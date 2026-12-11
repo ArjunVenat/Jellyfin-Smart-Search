@@ -125,7 +125,7 @@ Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-lat
 
 | # | Decision | Options | Decided by (metric + rule) | Depends on | Decide by | Status | ADR |
 |---|---|---|---|---|---|---|---|
-| 1 | Integration approach (e.g. fork behind a feature flag, sidecar, ...) | | | | | Open | |
+| 1 | Integration approach | Plugin only; plugin + forked web client; sidecar + modified client; server fork | Meets D3 in the web client without writing watch state, access control inside Jellyfin, title search intact; lowest upgrade cost wins | Jellyfin integration research | | Accepted: plugin + forked web client | [ADR-003](arch/ADR-003-jellyfin-integration.md) |
 | 2 | Overall retrieval approach | | | | | Open | [ADR-001](arch/ADR-001-multimodal-rag-pipeline.md) |
 | 3 | Separate the throughput path (offline indexing) from the latency path (per-query serving) | | | | | Open | [ADR-002](arch/ADR-002-throughput-vs-latency.md) |
 

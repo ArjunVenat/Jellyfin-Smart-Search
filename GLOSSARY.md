@@ -14,6 +14,16 @@ _Avoid_: Scene (as a name for a result), clip, hit
 A single movie or TV episode in the user's Jellyfin library.
 _Avoid_: Video, file, title (a title is metadata, not the item)
 
+### How users search
+
+**Title search**:
+Jellyfin's built-in search over titles and other metadata; it returns **Media items** by name.
+_Avoid_: Normal search
+
+**Smart search**:
+Searching by describing what happens on screen; it returns **Moments**, grouped by the **Media item** they point into. The user picks it or **Title search** with a toggle on the search bar.
+_Avoid_: Feature flag (the toggle is a user's choice, not a deployment switch), semantic search
+
 ### What gets indexed
 
 **Segment**:
