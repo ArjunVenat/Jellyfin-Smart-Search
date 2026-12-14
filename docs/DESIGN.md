@@ -48,24 +48,27 @@ When a user of the Jellyfin server searches for something like "red car" or "man
 
 ## D4. Success Metrics
 
-<!-- Name the metrics that decide things. Targets can say "TBD after baseline" at v0. -->
+Full definitions, and the reasons for them: [ADR-004](arch/ADR-004-evaluation-plan.md).
 
 | Metric | Measured on | Target | Baseline |
 |---|---|---|---|
-| | | TBD | TBD |
+| Recall@10 (decides) | Single-answer queries, first 10 Moments in UI order | Beats best baseline (paired bootstrap, 95%) on dev; same direction on test. Numeric target set after baselines run | TBD |
+| Precision@10 (distinct hits) | Many-answer queries, judged pool | Must not drop > 10 points vs. the default option | TBD |
+| MRR@10, right Media item, same Scene, start offset | Single-answer queries | Reported, not deciding | TBD |
+| Per-category Recall@10 / P@10 | Each query category | Reported, directional; action/motion has no pass mark | TBD |
+| Paraphrase score drop | One paraphrase per query | Reported, robustness only | TBD |
 
 ## D5. Evaluation Plan
 
-<!-- TODO:
-- What counts as a hit?
-- Query types (taxonomy)
-- Queries with one answer vs. many answers
-- Who writes the queries, and how bias is limited
-- Dev/test split, and when the test set is frozen
-- Eval corpus (the titles indexed for experiments) vs. the full library
-- Baselines every option is compared against
-- How a difference between two options is judged significant
--->
+Decided in [ADR-004](arch/ADR-004-evaluation-plan.md). In short:
+
+- **Hit:** a Moment inside a **Labelled span** or up to 3 s before it (single-answer); a yes under a frozen rubric (many-answer).
+- **Queries:** 100 (70 single-answer, 30 many-answer), written and labelled by the user before seeing any output; five categories (object, action/motion, setting, dialogue, composite), English only.
+- **Eval corpus:** about 20 media items with English text subtitles, chosen to include animation, dark, letterboxed, and motion-heavy content. Titles private.
+- **Split:** 70 dev / 30 test by query, frozen before any system runs; test runs once.
+- **Baselines:** subtitle BM25, subtitle dense, frames every 2 s + SigLIP 2 B/16.
+- **Comparing options:** simpler default wins unless a paired bootstrap on dev Recall@10 shows a gain; gaps under about 15–20 points can't be detected.
+- **Judge:** a local VLM may extend many-answer pools only, if it agrees with the user at κ ≥ 0.8.
 
 ## D6. Data Sources and Scope
 
@@ -130,6 +133,7 @@ Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-lat
 | 1 | Integration approach | Plugin only; plugin + forked web client; sidecar + modified client; server fork | Meets D3 in the web client without writing watch state, access control inside Jellyfin, title search intact; lowest upgrade cost wins | Jellyfin integration research | | Accepted: plugin + forked web client | [ADR-003](arch/ADR-003-jellyfin-integration.md) |
 | 2 | Overall retrieval approach | | | | | Open | [ADR-001](arch/ADR-001-multimodal-rag-pipeline.md) |
 | 3 | Separate the throughput path (offline indexing) from the latency path (per-query serving) | Query service on cluster CPU; on the GPU laptop; cluster with laptop fallback; sidecar in the Jellyfin pod | Query service p95 ≤ 500 ms on a worker node under transcoding load, v1 eval index; int8 only if recall holds | Embedding model choice | | Provisional: cluster CPU Deployment, laptop indexes | [ADR-002](arch/ADR-002-throughput-vs-latency.md) |
+| 4 | Evaluation plan and success metrics | Span IoU; point ± N s; point in Labelled span; LLM judge only | Method decision; self-checked by the labelling trial | | | Accepted: point in Labelled span, Recall@10 / P@10 | [ADR-004](arch/ADR-004-evaluation-plan.md) |
 
 ## D16. Risks and Milestones
 
@@ -154,3 +158,4 @@ Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-lat
 |---|---|---|
 | 2026-11-23 | v0 | Restructured into D1–D16; brainstorm moved to notes.md; hardware constraints added; ADR-001 and ADR-002 opened. |
 | 2026-12-14 | v0 | ADR-002 Provisional: query service on the cluster CPU, indexing on the laptop, model pinned by a manifest; mini PC and cluster facts in D2. |
+| 2026-12-14 | v0 | ADR-004 Accepted: evaluation plan; D4 and D5 filled in. |

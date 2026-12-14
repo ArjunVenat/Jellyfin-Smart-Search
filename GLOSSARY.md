@@ -37,3 +37,9 @@ _Avoid_: Using it to mean the indexed unit (that is a **Segment**)
 **Scene**:
 In the film sense: a group of **Shots** in one place and continuous time.
 _Avoid_: Using it to mean the indexed unit or a search result
+
+### How search is judged
+
+**Labelled span**:
+The stretch of a **Media item** marked as the answer to an eval query, from when what the query describes first becomes visible or audible to when it stops. A returned **Moment** that falls inside it (or just before it) is a hit.
+_Avoid_: Ground truth timestamp, answer segment
