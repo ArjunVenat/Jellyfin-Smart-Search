@@ -28,7 +28,8 @@ Jellyfin is a free and open source media server for sharing digital media files.
 - **GPU:** one laptop with an NVIDIA RTX 4060 Laptop GPU (8 GB VRAM). This is the only GPU, and the main candidate for embedding work, to avoid cloud costs.
   - 8 GB VRAM limits which model sizes and batch sizes fit.
   - A laptop can sleep, overheat and slow down, or leave the house.
-- **Mini PCs:** CPU-only. Candidates for decoding video and streaming frames to the GPU laptop.
+- **Mini PCs:** two, CPU-only (Ryzen 7 6800H, 8 cores / 16 threads, 16 GB DDR5, Radeon 680M iGPU). They are the worker nodes of a Kubernetes cluster (one separate control plane) that runs Jellyfin, with iGPU passthrough for transcoding. Candidates for decoding video, and the home of the query service ([ADR-002](arch/ADR-002-throughput-vs-latency.md)).
+- **GPU laptop:** outside the cluster.
 - **Storage:** media on TrueNAS, reached over NFS (see D6).
 
 <!-- TODO: time budget, privacy (what may and may not leave the homelab), legal or ethical limits (e.g. no face recognition), own library only. -->
@@ -88,8 +89,9 @@ The repo is public, so only coarse figures are recorded here. Exact counts live 
 <!-- High-level flow and an architecture diagram. At v0, describe candidate shapes and point to the open decisions in D15. -->
 
 Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-latency.md)):
-- **Offline indexing (throughput):** batch processing of the media library.
-- **Query serving (latency):** answering one user search.
+- **Offline indexing (throughput):** batch processing of the media library, on the GPU laptop, outside the cluster; started by hand and resumable.
+- **Query serving (latency):** answering one user search. A query service (its own Deployment, CPU only) on the cluster's worker nodes embeds the query and searches the index; the Jellyfin plugin calls it by cluster DNS name ([ADR-003](arch/ADR-003-jellyfin-integration.md)).
+- **Coupling:** both paths load the model pinned in one model manifest; the query service refuses an index stamped with a different model.
 
 ## D8. Data Model
 
@@ -127,7 +129,7 @@ Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-lat
 |---|---|---|---|---|---|---|---|
 | 1 | Integration approach | Plugin only; plugin + forked web client; sidecar + modified client; server fork | Meets D3 in the web client without writing watch state, access control inside Jellyfin, title search intact; lowest upgrade cost wins | Jellyfin integration research | | Accepted: plugin + forked web client | [ADR-003](arch/ADR-003-jellyfin-integration.md) |
 | 2 | Overall retrieval approach | | | | | Open | [ADR-001](arch/ADR-001-multimodal-rag-pipeline.md) |
-| 3 | Separate the throughput path (offline indexing) from the latency path (per-query serving) | | | | | Open | [ADR-002](arch/ADR-002-throughput-vs-latency.md) |
+| 3 | Separate the throughput path (offline indexing) from the latency path (per-query serving) | Query service on cluster CPU; on the GPU laptop; cluster with laptop fallback; sidecar in the Jellyfin pod | Query service p95 ≤ 500 ms on a worker node under transcoding load, v1 eval index; int8 only if recall holds | Embedding model choice | | Provisional: cluster CPU Deployment, laptop indexes | [ADR-002](arch/ADR-002-throughput-vs-latency.md) |
 
 ## D16. Risks and Milestones
 
@@ -151,3 +153,4 @@ Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-lat
 | Date | Stage | Change |
 |---|---|---|
 | 2026-11-23 | v0 | Restructured into D1–D16; brainstorm moved to notes.md; hardware constraints added; ADR-001 and ADR-002 opened. |
+| 2026-12-14 | v0 | ADR-002 Provisional: query service on the cluster CPU, indexing on the laptop, model pinned by a manifest; mini PC and cluster facts in D2. |
