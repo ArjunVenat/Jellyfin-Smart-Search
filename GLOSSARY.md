@@ -14,6 +14,16 @@ _Avoid_: Scene (as a name for a result), clip, hit
 A single movie or TV episode in the user's Jellyfin library.
 _Avoid_: Video, file, title (a title is metadata, not the item)
 
+### How users search
+
+**Title search**:
+Jellyfin's built-in search over titles and other metadata; it returns **Media items** by name.
+_Avoid_: Normal search
+
+**Smart search**:
+Searching by describing what happens on screen; it returns **Moments**, grouped by the **Media item** they point into. The user picks it or **Title search** with a toggle on the search bar.
+_Avoid_: Feature flag (the toggle is a user's choice, not a deployment switch), semantic search
+
 ### What gets indexed
 
 **Segment**:
@@ -27,3 +37,9 @@ _Avoid_: Using it to mean the indexed unit (that is a **Segment**)
 **Scene**:
 In the film sense: a group of **Shots** in one place and continuous time.
 _Avoid_: Using it to mean the indexed unit or a search result
+
+### How search is judged
+
+**Labelled span**:
+The stretch of a **Media item** marked as the answer to an eval query, from when what the query describes first becomes visible or audible to when it stops. A returned **Moment** that falls inside it (or just before it) is a hit.
+_Avoid_: Ground truth timestamp, answer segment
