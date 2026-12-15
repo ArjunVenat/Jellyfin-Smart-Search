@@ -41,5 +41,5 @@ _Avoid_: Using it to mean the indexed unit or a search result
 ### How search is judged
 
 **Labelled span**:
-The stretch of a **Media item** marked as the answer to an eval query, from when what the query describes first becomes visible or audible to when it stops. A returned **Moment** that falls inside it (or just before it) is a hit.
+The stretch of a **Media item** marked as the answer to an eval query: where landing would satisfy the searcher. For a visual query, from when what it describes first becomes visible to when it stops; for a dialogue query, the whole exchange containing the line. A returned **Moment** that falls inside it (or just before it) is a hit.
 _Avoid_: Ground truth timestamp, answer segment

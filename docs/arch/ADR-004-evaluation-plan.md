@@ -44,15 +44,15 @@ Option C, with the following plan.
 ### What counts as a hit
 
 - **Single-answer queries:** a returned Moment is a hit if its timestamp is inside the **Labelled span**, or up to **3 s before** its start. Only the first result in a span counts; later results in the same span count as misses.
-- **Labelled span:** from when what is described first becomes visible or audible to when it stops. Gaps under 5 s are joined.
-- **Diagnostics, reported but not deciding:** right Media item; same **Scene** ("ballpark", single-answer only; dropped if Scene labels prove too costly in the trial); the start offset from the span.
+- **Labelled span:** the stretch where landing would satisfy the searcher. For visual queries, from when what is described first becomes visible to when it stops. For dialogue queries, the whole exchange containing the line, from its first turn to its last, so a slightly misremembered quote still lands at the start of the conversation. Gaps under 5 s are joined. (Dialogue rule added 2026-12-14 during the labelling trial, before any system ran.)
+- **Diagnostics, reported but not deciding:** right Media item; ~~same **Scene**~~ (dropped in the labelling trial, 2026-12-14: Scene bounds were skipped in practice and not worth the labelling time); the start offset from the span.
 - **Many-answer queries:** each result is judged yes/no against a written rubric. Two results inside the same span count once.
 - Long Segments must return their best-matching frame as the timestamp, not the Segment's start. (Input to the Search unit ticket.)
 
 ### Metrics
 
 - **The ranked list** is the first 10 Moments **in the order the UI shows them** (grouped by Media item, per ADR-003). The ungrouped top 10 is reported as a diagnostic: the gap shows whether grouping hides correct hits.
-- **Single-answer: Recall@10 decides.** Also reported: MRR@10, same-Scene rate, right-Media-item rate, start offset.
+- **Single-answer: Recall@10 decides.** Also reported: MRR@10, right-Media-item rate, start offset.
 - **Many-answer: Precision@10** (distinct hits). Recall cannot be measured here: the full set of right answers is unknown.
 - **Per category:** every option is reported per query category as well as overall. Overall decides; per-category numbers (about 10–15 queries each) are directional.
 - **Robustness:** each query gets one LLM-drafted paraphrase (from the query text only, checked by the user). The score drop on paraphrases is reported; paraphrases decide nothing and are not among the 100.

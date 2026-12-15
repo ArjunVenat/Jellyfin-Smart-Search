@@ -103,7 +103,10 @@ def check(queries: list, items: dict) -> tuple[list[str], list[str]]:
             warnings.append(f"{qid}: many-answer spans come from pooling, not now; ignored")
         if len(spans) > 1:
             warnings.append(f"{qid}: {len(spans)} spans; is it really single-answer?")
-        for s in spans:
+        anchor = q.get("anchor") or []
+        if anchor and q.get("answer") != "many":
+            err("anchor is for many-answer queries only")
+        for s in spans + anchor:
             if s.get("item") not in items:
                 err(f"span item {s.get('item')!r} not in corpus.yaml")
             try:
@@ -142,7 +145,8 @@ def cmd_validate(_args) -> int:
         if mins:
             print(f"  labelling: {sum(mins):.0f} min over {len(mins)} queries, "
                   f"median {statistics.median(mins):.1f} min/query "
-                  f"-> 100 queries ~ {statistics.median(mins) * 100 / 60:.1f} h")
+                  f"-> 70 single-answer labels ~ {statistics.median(mins) * 70 / 60:.1f} h, "
+                  f"42 (the 60-query fallback) ~ {statistics.median(mins) * 42 / 60:.1f} h")
     return 1 if errors else 0
 
 
@@ -190,8 +194,9 @@ def find_mpv() -> str:
 def cmd_play(args) -> int:
     path = item_path(args.item)
     opts = f"mark-file={MARKS.as_posix()},mark-item={args.item}"
-    return subprocess.call([find_mpv(),f"--script={MARK_LUA}", f"--script-opts={opts}",
-                            "--osd-fractions", str(path)])
+    extra = [f"--start={args.start}"] if args.start else []
+    return subprocess.call([find_mpv(), f"--script={MARK_LUA}", f"--script-opts={opts}",
+                            "--osd-fractions", *extra, str(path)])
 
 
 def cmd_marks(args) -> int:
@@ -316,7 +321,9 @@ def main() -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     sub.add_parser("validate").set_defaults(fn=cmd_validate)
     sub.add_parser("locate").set_defaults(fn=cmd_locate)
-    p = sub.add_parser("play"); p.add_argument("item"); p.set_defaults(fn=cmd_play)
+    p = sub.add_parser("play"); p.add_argument("item")
+    p.add_argument("--start", help="jump to a time first, e.g. 1:02:00")
+    p.set_defaults(fn=cmd_play)
     p = sub.add_parser("marks"); p.add_argument("-n", type=int, default=10); p.set_defaults(fn=cmd_marks)
     p = sub.add_parser("cropdetect"); p.add_argument("items", nargs="+"); p.set_defaults(fn=cmd_cropdetect)
     sub.add_parser("agreement").set_defaults(fn=cmd_agreement)
