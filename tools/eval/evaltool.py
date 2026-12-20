@@ -7,7 +7,8 @@ The data lives in docs/private/eval/ (gitignored). This script holds no library 
   python tools/eval/evaltool.py play <item-id>       open an item in mpv with the mark script
   python tools/eval/evaltool.py marks [-n N]         show recent marks as span snippets
   python tools/eval/evaltool.py cropdetect <id>...   sample letterbox bars with ffmpeg
-  python tools/eval/evaltool.py agreement            compare relabel.yaml with queries.yaml
+  python tools/eval/evaltool.py relabel [<qid>]      blind relabel: list queries, or mark one
+  python tools/eval/evaltool.py agreement            compare relabel marks with queries.yaml
   python tools/eval/evaltool.py split [--seed S]     write split.yaml (70 dev / 30 test)
   python tools/eval/evaltool.py freeze               hash the frozen files into docs/eval/
 """
@@ -33,7 +34,7 @@ EVAL = REPO / "docs" / "private" / "eval"
 QUERIES = EVAL / "queries.yaml"
 CORPUS = EVAL / "corpus.yaml"
 MARKS = EVAL / "marks.yaml"
-RELABEL = EVAL / "relabel.yaml"
+RELABEL_MARKS = EVAL / "relabel-marks.yaml"
 SPLIT = EVAL / "split.yaml"
 RUBRIC = EVAL / "rubric.md"
 HASHES = REPO / "docs" / "eval" / "frozen-hashes.txt"
@@ -138,6 +139,8 @@ def cmd_validate(_args) -> int:
             print(f"  {field:9}", ", ".join(f"{k} {v}" for k, v in sorted(c.items(), key=str)))
         tags = collections.Counter(t for q in queries for t in q.get("tags") or [])
         print("  tags     ", ", ".join(f"{k} {v}" for k, v in sorted(tags.items())) or "-")
+        hinted = sum(bool(q.get("hint")) for q in queries)
+        print(f"  hinted    {hinted} of {n} prompted by agent hints (hints.md)")
         action = sum(q.get("category") == "action" for q in queries) / n
         if n >= 20 and not 0.18 <= action <= 0.32:
             print(f"  note: action/motion is {action:.0%}; ADR-004 aims for about 25%")
@@ -191,12 +194,16 @@ def find_mpv() -> str:
     sys.exit("mpv not found: put it on PATH or set MPV to mpv.exe")
 
 
-def cmd_play(args) -> int:
-    path = item_path(args.item)
-    opts = f"mark-file={MARKS.as_posix()},mark-item={args.item}"
-    extra = [f"--start={args.start}"] if args.start else []
+def mpv(item_id: str, mark_file: Path, query: str = "", extra: list[str] = ()) -> int:
+    opts = f"mark-file={mark_file.as_posix()},mark-item={item_id}"
+    if query:
+        opts += f",mark-query={query}"
     return subprocess.call([find_mpv(), f"--script={MARK_LUA}", f"--script-opts={opts}",
-                            "--osd-fractions", *extra, str(path)])
+                            "--osd-fractions", *extra, str(item_path(item_id))])
+
+
+def cmd_play(args) -> int:
+    return mpv(args.item, MARKS, extra=[f"--start={args.start}"] if args.start else [])
 
 
 def cmd_marks(args) -> int:
@@ -230,24 +237,69 @@ def cmd_cropdetect(args) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- blind relabel
+# The relabel never shows the original times: marks go to relabel-marks.yaml (not marks.yaml),
+# the list prints text and item only, and mpv starts at 0:00 without resuming a saved position.
+
+def relabel_targets() -> list[dict]:
+    """Labelled single-answer queries, in a fixed shuffled order (not the order written)."""
+    qs = [q for q in load(QUERIES).get("queries") or [] if q.get("answer") == "single" and q.get("spans")]
+    random.Random(7).shuffle(qs)
+    return qs
+
+
+def relabel_marks() -> dict[str, list[dict]]:
+    marks = yaml.safe_load(RELABEL_MARKS.read_text(encoding="utf-8")) if RELABEL_MARKS.exists() else None
+    by_query = collections.defaultdict(list)
+    for m in marks or []:
+        if m.get("kind") == "span" and m.get("query"):
+            by_query[m["query"]].append(m)
+    return by_query
+
+
+def cmd_relabel(args) -> int:
+    targets = relabel_targets()
+    done = relabel_marks()
+    if not args.query:
+        print("Blind relabel. Don't open queries.yaml or marks.yaml until `agreement` has run.\n")
+        for q in targets:
+            n = len(done.get(q["id"], []))
+            status = f"{n} span(s) marked" if n else "to do"
+            print(f"  {q['id']}  [{status:>16}]  {q['spans'][0]['item']:<14} {q['text']}")
+        left = sum(q["id"] not in done for q in targets)
+        print(f"\n{left} to do. Mark one: python tools/eval/evaltool.py relabel <qid>")
+        print("Wrong mark? Delete its line in relabel-marks.yaml (it holds only your new times).")
+        return 0
+    q = next((q for q in targets if q["id"] == args.query), None)
+    if not q:
+        sys.exit(f"{args.query}: not a labelled single-answer query")
+    item = q["spans"][0]["item"]
+    print(f"{q['id']}: \"{q['text']}\" in {item}. Find it, F2 at the start, F3 at the end"
+          " (two spans if the moment is split). Close mpv when done.")
+    return mpv(item, RELABEL_MARKS, query=q["id"], extra=["--no-resume-playback"])
+
+
 # --------------------------------------------------------------------------- relabel agreement
 
 def cmd_agreement(_args) -> int:
     original = {q["id"]: q for q in load(QUERIES).get("queries") or []}
+    relabelled = relabel_marks()
+    if not relabelled:
+        sys.exit(f"no relabel marks in {RELABEL_MARKS.relative_to(REPO)}; run `relabel` first")
     rows = []
-    for r in load(RELABEL).get("queries") or []:
-        q = original.get(r["id"])
-        if not q or not q.get("spans") or not r.get("spans"):
-            print(f"skip {r['id']}: nothing to compare")
+    for qid, marks in sorted(relabelled.items()):
+        q = original.get(qid)
+        if not q or not q.get("spans"):
+            print(f"skip {qid}: nothing to compare")
             continue
-        a, b = q["spans"][0], r["spans"][0]
-        if a["item"] != b["item"]:
-            print(f"{r['id']}: different item ({a['item']} vs {b['item']})")
-            continue
-        ds = seconds(b["start"]) - seconds(a["start"])
-        de = seconds(b["end"]) - seconds(a["end"])
-        rows.append((r["id"], ds, de))
-        print(f"{r['id']}: start {ds:+6.2f} s   end {de:+6.2f} s")
+        old = sorted(q["spans"], key=lambda s: seconds(s["start"]))
+        new = sorted(marks, key=lambda s: seconds(s["start"]))
+        # Compare the moment's outer edges: first start (what the lead tolerance is about), last end.
+        ds = seconds(new[0]["start"]) - seconds(old[0]["start"])
+        de = seconds(new[-1]["end"]) - seconds(old[-1]["end"])
+        rows.append((qid, ds, de))
+        note = f"   ({len(old)} span(s) before, {len(new)} now)" if len(old) != len(new) else ""
+        print(f"{qid}: start {ds:+6.2f} s   end {de:+6.2f} s{note}")
     if not rows:
         return 1
     abs_start = [abs(ds) for _, ds, _ in rows]
@@ -326,6 +378,7 @@ def main() -> int:
     p.set_defaults(fn=cmd_play)
     p = sub.add_parser("marks"); p.add_argument("-n", type=int, default=10); p.set_defaults(fn=cmd_marks)
     p = sub.add_parser("cropdetect"); p.add_argument("items", nargs="+"); p.set_defaults(fn=cmd_cropdetect)
+    p = sub.add_parser("relabel"); p.add_argument("query", nargs="?"); p.set_defaults(fn=cmd_relabel)
     sub.add_parser("agreement").set_defaults(fn=cmd_agreement)
     p = sub.add_parser("split")
     p.add_argument("--seed", type=int, default=2026)

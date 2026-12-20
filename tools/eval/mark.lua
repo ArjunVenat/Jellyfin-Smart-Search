@@ -8,13 +8,14 @@
 -- file stays parseable by `evaltool.py marks`. Launch through `evaltool.py play`
 -- so the corpus item id and output file are passed in; otherwise:
 --   mpv --script=mark.lua --script-opts=mark-file=marks.yaml,mark-item=<id> <file>
+-- `mark-query=<qid>` (set by `evaltool.py relabel`) tags each mark with a query id.
 --
 -- Precise starts: pause, then step with `.` / `,` (one frame) before pressing F2.
 
 local mp = require "mp"
 local options = require "mp.options"
 
-local opts = { file = "eval-marks.yaml", item = "" }
+local opts = { file = "eval-marks.yaml", item = "", query = "" }
 options.read_options(opts, "mark")
 
 local pending = { span = nil, scene = nil }
@@ -50,9 +51,10 @@ local function finish(kind)
         return
     end
     local item = opts.item ~= "" and opts.item or mp.get_property("filename")
+    local query = opts.query ~= "" and ("query: " .. quote(opts.query) .. ", ") or ""
     local line = string.format(
-        "- {item: %s, kind: %s, start: %s, end: %s, wall: %s}\n",
-        quote(item), kind, quote(fmt(s)), quote(fmt(t)), quote(os.date("%Y-%m-%dT%H:%M:%S")))
+        "- {%sitem: %s, kind: %s, start: %s, end: %s, wall: %s}\n",
+        query, quote(item), kind, quote(fmt(s)), quote(fmt(t)), quote(os.date("%Y-%m-%dT%H:%M:%S")))
     local f, err = io.open(opts.file, "a")
     if not f then
         mp.osd_message("cannot write " .. opts.file .. ": " .. tostring(err), 5)
