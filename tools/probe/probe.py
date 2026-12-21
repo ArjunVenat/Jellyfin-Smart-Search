@@ -312,7 +312,7 @@ def cmd_pool(args) -> int:
     for q in queries():
         clips: list[dict] = []
         for v in runs.values():
-            for r in v.get(q["id"], []):
+            for r in v.get(q["id"], [])[:args.depth]:
                 if not any(c["item"] == r["item"] and abs(c["t"] - r["t"]) < POOL_MERGE_S for c in clips):
                     clips.append({"item": r["item"], "t": r["t"]})
         rng.shuffle(clips)
@@ -365,8 +365,9 @@ def cmd_judge(args) -> int:
 
 # --------------------------------------------------------------------------- report
 
-def cmd_report(_args) -> int:
+def cmd_report(args) -> int:
     runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    runs = {v: {q: r[:args.depth] for q, r in rs.items()} for v, rs in runs.items()}
     pool = load_yaml(PRIVATE / "pool.yaml")
     qs = queries()
 
@@ -384,7 +385,7 @@ def cmd_report(_args) -> int:
 
     unjudged = sum(c["verdict"] is None for clips in pool.values() for c in clips)
     lines = ["# Direction probe report (private)", "",
-             f"{len(qs)} agent-written queries, {len(runs)} variants, top {TOP_K}. "
+             f"{len(qs)} agent-written queries, {len(runs)} variants, top {args.depth}. "
              "Directional only: few queries, famous-moment bias, one judge.", ""]
     if unjudged:
         lines += [f"**{unjudged} pooled clips still unjudged: counted as misses.**", ""]
@@ -393,7 +394,7 @@ def cmd_report(_args) -> int:
         groups.append((cat, [q for q in qs if q["category"] == cat]))
     for tag in sorted({t for q in qs for t in q.get("tags") or []}):
         groups.append((f"tag:{tag}", [q for q in qs if tag in (q.get("tags") or [])]))
-    lines += ["## Hits in top 10 (and mean reciprocal rank of first hit)", "",
+    lines += ["## Hits in top N (and mean reciprocal rank of first hit)", "",
               "| group | n | " + " | ".join(runs) + " |", "|---|---|" + "---|" * len(runs)]
     for name, g in groups:
         cells = []
@@ -402,7 +403,7 @@ def cmd_report(_args) -> int:
             mrr = sum(1 / r for r in ranks if r) / len(g)
             cells.append(f"{sum(r is not None for r in ranks)} ({mrr:.2f})")
         lines.append(f"| {name} | {len(g)} | " + " | ".join(cells) + " |")
-    lines += ["", "## Rank of first hit per query (- = none in top 10)", "",
+    lines += ["", "## Rank of first hit per query (- = none in top N)", "",
               "| query | cat | tags | " + " | ".join(runs) + " |", "|---|---|---|" + "---|" * len(runs)]
     for q in qs:
         cells = [str(first_hit(v, q["id"]) or "-") for v in runs]
@@ -428,10 +429,12 @@ def main() -> int:
     sub.add_parser("search")
     p = sub.add_parser("pool")
     p.add_argument("--seed", type=int, default=20261220)
+    p.add_argument("--depth", type=int, default=TOP_K, help="pool each variant's top N (judge 5 first, then 10)")
     j = sub.add_parser("judge")
     j.add_argument("--length", type=float, default=8.0)
     j.add_argument("--lead", type=float, default=2.0, help="start this many seconds before the hit")
-    sub.add_parser("report")
+    rp = sub.add_parser("report")
+    rp.add_argument("--depth", type=int, default=TOP_K)
     args = ap.parse_args()
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg not on PATH")
