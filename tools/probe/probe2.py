@@ -1,0 +1,672 @@
+"""Direction probe, phase 2: explore more options (throwaway prototype).
+
+Builds on probe.py (same private inputs, data dir, pool, judges and report). Each option adds
+"producers" (deep ranked lists per query) and fusions; `search2` writes them all to runs.json so
+pool / aijudge / report from probe.py work unchanged.
+
+  python probe2.py decode            # one pass per item: frames at 1 fps + shot cuts (GPU decode)
+  python probe2.py shots             # shot list (cuts merged into segments) per item
+  python probe2.py embed --model b16 --rate 1     # embed 1 fps frames (b16 | so400m | pe)
+  python probe2.py caption           # local VLM caption per segment (long; guarded, resumable)
+  python probe2.py vlembed           # Qwen3-VL-Embedding over segment frames (multi-frame)
+  python probe2.py analyze           # local LLM: query type, caption rewrite, visual parts
+  python probe2.py search2           # all producers + fusions -> runs.json (top 100 kept)
+  python probe2.py report2           # variants as rows, set A (tune) vs set B (held out)
+
+Media, frames, captions and subtitle text stay on this machine.
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import json
+import math
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+import probe
+from probe import DATA, PRIVATE, RAW_SIZE, items, queries
+
+SCENE_THRESHOLD = 0.3
+MIN_SEG_S, MAX_SEG_S = 3.0, 12.0  # shots merged/split into segments in this range
+
+
+# --------------------------------------------------------------------------- decode (1 fps + cuts)
+
+def raw1(it_id: str) -> tuple[Path, Path, Path]:
+    return DATA / f"raw1-{it_id}.u8", DATA / f"raw1-{it_id}.json", DATA / f"cuts-{it_id}.txt"
+
+
+def cmd_decode(args) -> int:
+    for it in items():
+        out, meta, cuts = raw1(it["id"])
+        if meta.exists():
+            print(f"{it['id']}: already decoded")
+            continue
+        frame_bytes = RAW_SIZE * RAW_SIZE * 3
+        est = int(probe.duration(it["path"])) + 1
+        fc = (f"[0:v]split=2[a][b];[a]fps=1,scale={RAW_SIZE}:{RAW_SIZE}:flags=bicubic[f];"
+              f"[b]scale=160:90,select='gt(scene\\,{SCENE_THRESHOLD})',"
+              f"metadata=print:file={cuts.name}[s]")
+        ok = False
+        for hw in (["-hwaccel", "cuda"], []):
+            cmd = ["ffmpeg", "-v", "error", "-y", *hw, "-i", str(it["path"]), "-an", "-sn",
+                   "-filter_complex", fc, "-map", "[f]", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1",
+                   "-map", "[s]", "-f", "null", "-"]
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, cwd=DATA)
+            n = 0
+            t0 = time.time()
+            with open(out, "wb") as f:
+                while chunk := proc.stdout.read(frame_bytes):
+                    if len(chunk) < frame_bytes:
+                        break
+                    f.write(chunk)
+                    n += 1
+                    if n % 600 == 0:
+                        print(f"  {it['id']}: {n}/{est} s decoded, {n / (time.time() - t0):.1f}x realtime",
+                              flush=True)
+            if proc.wait() == 0 and n > 0:
+                ok = True
+                break
+            print(f"  {it['id']}: decode failed with {hw or 'software'}; retrying", flush=True)
+        if not ok:
+            sys.exit(f"could not decode {it['id']}")
+        meta.write_text(json.dumps({"n": n, "every_s": 1.0}))
+        print(f"{it['id']}: {n} frames at 1 fps, {len(read_cuts(it['id']))} cuts")
+    return 0
+
+
+def read_cuts(it_id: str) -> list[float]:
+    ts = []
+    for line in raw1(it_id)[2].read_text(encoding="utf-8", errors="replace").splitlines():
+        if "pts_time:" in line:
+            ts.append(float(line.split("pts_time:")[1].split()[0]))
+    return ts
+
+
+def frames1(it_id: str) -> np.ndarray:
+    out, meta, _ = raw1(it_id)
+    n = json.loads(meta.read_text())["n"]
+    return np.memmap(out, dtype=np.uint8, mode="r", shape=(n, RAW_SIZE, RAW_SIZE, 3))
+
+
+# --------------------------------------------------------------------------- segments
+
+def segments(it_id: str) -> list[tuple[float, float]]:
+    """Shot cuts -> segments of MIN_SEG_S..MAX_SEG_S (short shots merged, long ones split)."""
+    path = DATA / f"segs-{it_id}.json"
+    if path.exists():
+        return [tuple(x) for x in json.loads(path.read_text())]
+    n = json.loads(raw1(it_id)[1].read_text())["n"]
+    bounds = [0.0] + sorted(c for c in read_cuts(it_id) if 0 < c < n) + [float(n)]
+    merged, cur = [], None
+    for a, b in zip(bounds, bounds[1:]):
+        cur = [a, b] if cur is None else [cur[0], b]
+        if cur[1] - cur[0] >= MIN_SEG_S:
+            merged.append(cur)
+            cur = None
+    if cur:
+        if merged:
+            merged[-1][1] = cur[1]
+        else:
+            merged.append(cur)
+    segs = []
+    for a, b in merged:
+        k = max(1, math.ceil((b - a) / MAX_SEG_S))
+        segs += [(round(a + i * (b - a) / k, 2), round(a + (i + 1) * (b - a) / k, 2)) for i in range(k)]
+    path.write_text(json.dumps(segs))
+    return segs
+
+
+def seg_frames(seg: tuple[float, float], n: int, k: int) -> list[int]:
+    """Up to k 1-fps frame indices spread evenly inside the segment."""
+    lo, hi = int(math.floor(seg[0])), max(int(math.floor(seg[0])) + 1, int(math.ceil(seg[1])))
+    idx = list(range(lo, min(hi, n)))
+    if len(idx) <= k:
+        return idx or [min(lo, n - 1)]
+    return [idx[round(i * (len(idx) - 1) / (k - 1))] for i in range(k)] if k > 1 else [idx[len(idx) // 2]]
+
+
+def aspect(it: dict) -> float:
+    out = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+                          "stream=width,height", "-of", "csv=p=0", str(it["path"])],
+                         capture_output=True, text=True, check=True).stdout
+    w, h = (int(x) for x in out.strip().split(",")[:2])
+    return w / h
+
+
+def unsquash(frame: np.ndarray, ar: float, width: int = 448):
+    """Cached frames are squashed to a square; restore the item's aspect for VLM input."""
+    from PIL import Image
+    return Image.fromarray(np.asarray(frame)).resize((width, int(round(width / ar / 2)) * 2), Image.BICUBIC)
+
+
+def cmd_shots(_args) -> int:
+    for it in items():
+        segs = segments(it["id"])
+        lens = [b - a for a, b in segs]
+        print(f"{it['id']}: {len(read_cuts(it['id']))} cuts -> {len(segs)} segments, "
+              f"median {np.median(lens):.1f}s")
+    return 0
+
+
+# --------------------------------------------------------------------------- image encoders (1 fps)
+
+OPENCLIP = {"pe": ("PE-Core-L-14-336", "meta")}
+
+
+class ImageEncoder:
+    """One interface over SigLIP 2 (transformers) and PE-Core (open_clip)."""
+
+    def __init__(self, name: str, dev: str | None = None):
+        import torch
+        self.torch, self.name = torch, name
+        self.dev = dev or probe.device()
+        if name in OPENCLIP:
+            import open_clip
+            arch, tag = OPENCLIP[name]
+            self.model, _, self.pre = open_clip.create_model_and_transforms(arch, pretrained=tag)
+            self.model = self.model.to(self.dev).eval()
+            if self.dev == "cuda":
+                self.model = self.model.half()
+            self.tok = open_clip.get_tokenizer(arch)
+        else:
+            from transformers import AutoModel, AutoProcessor
+            dtype = torch.float16 if self.dev == "cuda" else torch.float32
+            self.model = AutoModel.from_pretrained(probe.IMAGE_MODELS[name], dtype=dtype).to(self.dev).eval()
+            self.proc = AutoProcessor.from_pretrained(probe.IMAGE_MODELS[name])
+
+    def images(self, frames: list) -> np.ndarray:
+        torch = self.torch
+        with torch.no_grad():
+            if self.name in OPENCLIP:
+                from PIL import Image
+                x = torch.stack([self.pre(Image.fromarray(np.asarray(f))) for f in frames]).to(self.dev)
+                e = self.model.encode_image(x.half() if self.dev == "cuda" else x)
+            else:
+                x = self.proc(images=list(frames), return_tensors="pt").to(self.dev)
+                pv = x["pixel_values"]
+                e = probe.as_tensor(self.model.get_image_features(pixel_values=pv.half() if self.dev == "cuda" else pv))
+        return torch.nn.functional.normalize(e.float(), dim=-1).cpu().numpy()
+
+    def texts(self, texts: list[str]) -> np.ndarray:
+        torch = self.torch
+        with torch.no_grad():
+            if self.name in OPENCLIP:
+                e = self.model.encode_text(self.tok(texts).to(self.dev))
+            else:
+                x = self.proc(text=[t.lower() for t in texts], padding="max_length", max_length=64,
+                              truncation=True, return_tensors="pt").to(self.dev)
+                e = probe.as_tensor(self.model.get_text_features(**x))
+        return torch.nn.functional.normalize(e.float(), dim=-1).cpu().numpy()
+
+
+def cmd_embed(args) -> int:
+    enc = ImageEncoder(args.model)
+    for it in items():
+        out = DATA / f"frames1-{args.model}-{it['id']}.npy"
+        if out.exists():
+            print(f"{it['id']}: done")
+            continue
+        fr = frames1(it["id"])
+        embs = [enc.images([fr[j] for j in range(i, min(i + args.batch, len(fr)))])
+                for i in range(0, len(fr), args.batch)]
+        np.save(out, np.concatenate(embs).astype(np.float16))
+        print(f"{it['id']}: embedded {len(fr)} frames (1 fps) with {args.model}", flush=True)
+    return 0
+
+
+# --------------------------------------------------------------------------- captions (local VLM)
+
+CAPTION_PROMPT = ("These are {n} frames, in order, from one short segment of a film or TV episode. "
+                  "Describe the segment for a video search index in 2-3 plain sentences: the people "
+                  "(appearance and clothing, not names), what they are doing, notable objects, the "
+                  "setting, lighting or time of day, and any visible text. Be literal and specific.")
+
+
+def load_vlm():
+    import os
+    os.environ.setdefault("USE_HUB_KERNELS", "NO")
+    import torch
+    from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3VLForConditionalGeneration
+    model = Qwen3VLForConditionalGeneration.from_pretrained(
+        probe.VLMS["4b"], device_map="cuda", use_kernels=False, quantization_config=BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)).eval()
+    proc = AutoProcessor.from_pretrained(probe.VLMS["4b"])
+    proc.tokenizer.padding_side = "left"
+    return model, proc
+
+
+def generate(model, proc, convs: list, max_new: int) -> list[str]:
+    import torch
+    inputs = proc.apply_chat_template(convs, tokenize=True, add_generation_prompt=True, return_dict=True,
+                                      padding=True, return_tensors="pt").to(model.device)
+    with torch.no_grad():
+        out = model.generate(**inputs, max_new_tokens=max_new, do_sample=False)
+    return proc.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
+
+
+def guard(args, t0) -> str:
+    temp, mem = probe.gpu_state()
+    if temp >= args.max_temp or mem >= args.max_mem:
+        return f"GPU {temp} C / {mem} MiB over the limit"
+    if time.time() - t0 > args.max_minutes * 60:
+        return f"time limit {args.max_minutes} min"
+    return ""
+
+
+def cmd_caption(args) -> int:
+    model, proc = load_vlm()
+    t0, done, stop = time.time(), 0, ""
+    for it in items():
+        out = DATA / f"captions-{it['id']}.json"
+        caps = json.loads(out.read_text(encoding="utf-8")) if out.exists() else []
+        segs, fr, ar = segments(it["id"]), frames1(it["id"]), aspect(it)
+        for i in range(len(caps), len(segs), args.batch):
+            if stop := guard(args, t0):
+                break
+            batch = segs[i:i + args.batch]
+            convs = []
+            for seg in batch:
+                imgs = [unsquash(fr[j], ar) for j in seg_frames(seg, len(fr), args.frames)]
+                convs.append([{"role": "user", "content": [*({"type": "image", "image": im} for im in imgs),
+                                                           {"type": "text", "text": CAPTION_PROMPT.format(n=len(imgs))}]}])
+            texts = generate(model, proc, convs, 96)
+            caps += [{"start": a, "end": b, "text": t.strip()} for (a, b), t in zip(batch, texts)]
+            done += len(batch)
+            out.write_text(json.dumps(caps), encoding="utf-8")
+            if (i // args.batch) % 10 == 0:
+                print(f"  {it['id']}: {len(caps)}/{len(segs)} segments; {(time.time() - t0) / done:.2f}s/segment",
+                      flush=True)
+        if stop:
+            break
+        print(f"{it['id']}: {len(caps)}/{len(segs)} captioned", flush=True)
+    print(f"{'STOPPED: ' + stop + '. ' if stop else ''}captioned {done} segments in {time.time() - t0:.0f}s. "
+          "Rerun to resume.")
+    return 0
+
+
+# --------------------------------------------------------------------------- multi-frame embedding
+
+VL_EMB = "Qwen/Qwen3-VL-Embedding-2B"
+VL_QUERY_INSTRUCTION = "Retrieve the video segment that matches the description."
+
+
+def load_vlemb():
+    import torch
+    from huggingface_hub import hf_hub_download
+    sys.path.insert(0, str(Path(hf_hub_download(VL_EMB, "scripts/qwen3_vl_embedding.py")).parent))
+    from qwen3_vl_embedding import Qwen3VLEmbedder
+    return Qwen3VLEmbedder(VL_EMB, dtype=torch.bfloat16)
+
+
+def vl_vecs(emb, inputs: list[dict]) -> np.ndarray:
+    out = emb.process(inputs)
+    out = out[0] if isinstance(out, tuple) else out
+    return out.float().cpu().numpy() if hasattr(out, "cpu") else np.asarray(out, dtype=np.float32)
+
+
+def cmd_vlembed(args) -> int:
+    emb = load_vlemb()
+    t0, stop = time.time(), ""
+    for it in items():
+        out = DATA / f"vlemb-{it['id']}.npy"
+        if out.exists():
+            continue
+        segs, fr, ar = segments(it["id"]), frames1(it["id"]), aspect(it)
+        part = DATA / f"vlemb-{it['id']}.part.npy"
+        vecs = list(np.load(part)) if part.exists() else []
+        for i in range(len(vecs), len(segs), args.batch):
+            if stop := guard(args, t0):
+                break
+            batch = [{"video": [unsquash(fr[j], ar, 336) for j in seg_frames(s, len(fr), args.frames)]}
+                     for s in segs[i:i + args.batch]]
+            vecs += list(vl_vecs(emb, batch))
+            if (i // args.batch) % 20 == 0:
+                np.save(part, np.stack(vecs).astype(np.float16))
+                print(f"  {it['id']}: {len(vecs)}/{len(segs)}", flush=True)
+        np.save(part, np.stack(vecs).astype(np.float16))
+        if stop:
+            break
+        part.replace(out)
+        print(f"{it['id']}: {len(vecs)} segment embeddings", flush=True)
+    print(f"{'STOPPED: ' + stop + '. ' if stop else ''}{time.time() - t0:.0f}s. Rerun to resume.")
+    return 0
+
+
+# --------------------------------------------------------------------------- query analysis (local LLM)
+
+ANALYZE_PROMPT = """A user typed this query to find a moment in a film or TV episode:
+
+"{query}"
+
+Return JSON only, with these keys:
+- "type": "dialogue" if it is mainly a spoken line, "visual" if it describes what is seen, "both" if it needs both.
+- "caption": the query rewritten as one short literal image caption (what a single frame would show), no names.
+- "parts": 1 to 3 short visual phrases, each something visible on its own (split composite scenes)."""
+
+
+def cmd_analyze(_args) -> int:
+    model, proc = load_vlm()
+    out = PRIVATE / "qanalysis.json"
+    res = json.loads(out.read_text(encoding="utf-8")) if out.exists() else {}
+    qs = [q for q in queries() if q["id"] not in res]
+    for i in range(0, len(qs), 8):
+        batch = qs[i:i + 8]
+        replies = generate(model, proc, [[{"role": "user", "content": [
+            {"type": "text", "text": ANALYZE_PROMPT.format(query=q["text"])}]}] for q in batch], 160)
+        for q, r in zip(batch, replies):
+            m = re.search(r"\{.*\}", r, re.S)
+            try:
+                a = json.loads(m.group(0)) if m else {}
+            except json.JSONDecodeError:
+                a = {}
+            res[q["id"]] = {"type": a.get("type") if a.get("type") in ("dialogue", "visual", "both") else "both",
+                            "caption": a.get("caption") or q["text"],
+                            "parts": [p for p in (a.get("parts") or []) if isinstance(p, str)][:3] or [q["text"]]}
+    out.write_text(json.dumps(res, indent=1), encoding="utf-8")
+    types = collections.Counter(v["type"] for v in res.values())
+    print(f"analysed {len(res)} queries: {dict(types)}")
+    return 0
+
+
+# --------------------------------------------------------------------------- search (all producers)
+
+def scan(qv: np.ndarray, E: np.ndarray, meta: list[tuple], k: int = 400) -> list[tuple]:
+    """Cosine scan. Returns per query (cands, mu, sd) with cands = (score, item, t, end)."""
+    sims = qv @ E.T
+    out = []
+    for qi in range(len(qv)):
+        s = sims[qi]
+        top = np.argpartition(-s, min(k, len(s) - 1))[:k]
+        top = top[np.argsort(-s[top])]
+        out.append(([(float(s[j]), *meta[j]) for j in top], float(s.mean()), float(s.std() + 1e-6)))
+    return out
+
+
+def frame_units(prefix: str, model: str) -> tuple[np.ndarray, list[tuple]] | None:
+    """prefix 'frames' = 2 s sampling, 'frames1' = 1 fps."""
+    every = probe.FRAME_EVERY_S if prefix == "frames" else 1.0
+    Es, meta = [], []
+    for it in items():
+        p = DATA / f"{prefix}-{model}-{it['id']}.npy"
+        if not p.exists():
+            return None
+        e = np.load(p).astype(np.float32)
+        Es.append(e)
+        meta += [(it["id"], j * every, None) for j in range(len(e))]
+    return np.concatenate(Es), meta
+
+
+def seg_mean_units(model: str) -> tuple[np.ndarray, list[tuple]] | None:
+    Es, meta = [], []
+    for it in items():
+        p = DATA / f"frames1-{model}-{it['id']}.npy"
+        if not p.exists():
+            return None
+        e = np.load(p).astype(np.float32)
+        for a, b in segments(it["id"]):
+            idx = list(range(int(a), max(int(a) + 1, int(math.ceil(b)))))
+            v = e[[min(j, len(e) - 1) for j in idx]].mean(0)
+            Es.append(v / (np.linalg.norm(v) + 1e-9))
+            meta.append((it["id"], a, b))
+    return np.stack(Es), meta
+
+
+def text_units(kind: str) -> tuple[list[str], list[tuple]] | None:
+    texts, meta = [], []
+    for it in items():
+        if kind == "subs":
+            rows = json.loads((DATA / f"subs-{it['id']}.json").read_text(encoding="utf-8"))
+        elif kind == "cues":
+            rows = probe.parse_srt(it["subs_path"])
+        else:
+            p = DATA / f"captions-{it['id']}.json"
+            if not p.exists():
+                return None
+            rows = json.loads(p.read_text(encoding="utf-8"))
+            if len(rows) < len(segments(it["id"])):
+                return None
+        texts += [r["text"] for r in rows]
+        meta += [(it["id"], r["start"], r["end"]) for r in rows]
+    return texts, meta
+
+
+def bm25_scan(qtexts: list[str], texts: list[str], meta: list[tuple]) -> list[tuple]:
+    from rank_bm25 import BM25Okapi
+    bm = BM25Okapi([probe.tokens(t) or ["_"] for t in texts])
+    out = []
+    for q in qtexts:
+        s = bm.get_scores(probe.tokens(q))
+        top = [j for j in np.argsort(-s)[:400] if s[j] > 0]
+        out.append(([(float(s[j]), *meta[j]) for j in top], float(s.mean()), float(s.std() + 1e-6)))
+    return out
+
+
+def title_of(it: dict) -> str:
+    """Title from the item's folder name (private, read at runtime), e.g. 'Some Film (1999)' -> 'some film'."""
+    folder = Path(it["file"]).parts[1]
+    return " ".join(probe.tokens(re.sub(r"\(\d{4}\)", "", folder)) or [folder.lower()])
+
+
+def titled_item(qtext: str) -> str | None:
+    qt = " ".join(probe.tokens(qtext))
+    hits = [it["id"] for it in items() if title_of(it) and title_of(it) in qt]
+    return hits[0] if len(hits) == 1 else None
+
+
+def nms_deep(cands: list[tuple], k: int) -> list[dict]:
+    return probe.nms(cands, k=k)
+
+
+def fuse_rrf(lists: dict[str, list[dict]], weights: dict[str, float], k: int = 60) -> list[tuple]:
+    score, when = collections.defaultdict(float), {}
+    for name, lst in lists.items():
+        w = weights.get(name, 0)
+        if not w:
+            continue
+        for rank, r in enumerate(lst):
+            key = (r["item"], int(r["t"] // probe.NMS_S))
+            score[key] += w / (k + rank + 1)
+            if key not in when or rank < when[key][0]:
+                when[key] = (rank, r["t"], r.get("end"))
+    return [(s, key[0], when[key][1], when[key][2]) for key, s in score.items()]
+
+
+def fuse_maxz(raw: dict[str, tuple], names: list[str]) -> list[tuple]:
+    best = {}
+    for name in names:
+        if name not in raw:
+            continue
+        cands, mu, sd = raw[name]
+        for s, item, t, end in cands:
+            key = (item, int(t // probe.NMS_S))
+            z = (s - mu) / sd
+            if key not in best or z > best[key][0]:
+                best[key] = (z, item, t, end)
+    return list(best.values())
+
+
+def cmd_search2(args) -> int:
+    from sentence_transformers import SentenceTransformer
+    qs = queries()
+    qtexts = [q["text"] for q in qs]
+    qa = json.loads((PRIVATE / "qanalysis.json").read_text(encoding="utf-8")) \
+        if (PRIVATE / "qanalysis.json").exists() else {}
+    raw: dict[str, list[tuple]] = {}  # producer -> per query (cands, mu, sd)
+
+    # frame producers
+    for model in ("b16", "so400m", "pe"):
+        units = {p: frame_units(p, model) for p in ("frames", "frames1")}
+        seg = seg_mean_units(model) if units["frames1"] else None
+        if not any(units.values()):
+            continue
+        enc = ImageEncoder(model)
+        qv = enc.texts(qtexts)
+        for p, u in units.items():
+            if u:
+                raw[f"{'f2' if p == 'frames' else 'f1'}-{model}"] = scan(qv, *u)
+        if seg:
+            raw[f"seg-{model}"] = scan(qv, *seg)
+        if qa and units["frames1"]:
+            E, meta = units["frames1"]
+            raw[f"f1-{model}-cap"] = scan(enc.texts([qa[q["id"]]["caption"] for q in qs]), E, meta)
+            # composite: frame score = mean over the query's parts
+            per = []
+            for q in qs:
+                pv = enc.texts(qa[q["id"]]["parts"])
+                per.append(scan(pv.mean(0, keepdims=True) / np.linalg.norm(pv.mean(0)), E, meta)[0])
+            raw[f"f1-{model}-parts"] = per
+        del enc
+        import torch
+        torch.cuda.empty_cache()
+
+    # text producers
+    bge = SentenceTransformer(probe.TEXT_MODEL, device=probe.device())
+    qd = bge.encode([probe.TEXT_QUERY_PREFIX + t for t in qtexts], normalize_embeddings=True)
+    for kind in ("subs", "cues", "caps"):
+        tu = text_units(kind)
+        if not tu:
+            continue
+        texts, meta = tu
+        raw[f"{kind}-bm25"] = bm25_scan(qtexts, texts, meta)
+        if kind != "cues":
+            cache = DATA / f"bge-{kind}.npy"
+            if cache.exists() and len(np.load(cache)) == len(texts):
+                E = np.load(cache).astype(np.float32)
+            else:
+                E = bge.encode(texts, normalize_embeddings=True, batch_size=64)
+                np.save(cache, E.astype(np.float16))
+            raw[f"{kind}-dense"] = scan(qd, E, meta)
+    if qa and "caps-bm25" in raw:
+        texts, meta = text_units("caps")
+        raw["caps-dense-cap"] = scan(bge.encode([probe.TEXT_QUERY_PREFIX + qa[q["id"]]["caption"] for q in qs],
+                                                normalize_embeddings=True), np.load(DATA / "bge-caps.npy").astype(np.float32), meta)
+
+    # multi-frame embedding
+    if all((DATA / f"vlemb-{it['id']}.npy").exists() for it in items()):
+        E = np.concatenate([np.load(DATA / f"vlemb-{it['id']}.npy").astype(np.float32) for it in items()])
+        E /= np.linalg.norm(E, axis=1, keepdims=True)
+        meta = [(it["id"], a, b) for it in items() for a, b in segments(it["id"])]
+        emb = load_vlemb()
+        qv = vl_vecs(emb, [{"text": t, "instruction": VL_QUERY_INSTRUCTION} for t in qtexts])
+        qv /= np.linalg.norm(qv, axis=1, keepdims=True)
+        raw["vlemb"] = scan(qv, E, meta)
+        del emb
+
+    # per-producer top lists, then fusions
+    runs: dict[str, dict] = {}
+    deep: dict[str, list[list[dict]]] = {}
+    for name, per in raw.items():
+        deep[name] = [nms_deep(c, 200) for c, _, _ in per]
+        runs[name] = {q["id"]: deep[name][qi][:args.keep] for qi, q in enumerate(qs)}
+    frames_best = args.frames_best if args.frames_best in raw else ("f1-b16" if "f1-b16" in raw else "f2-b16")
+    visual = [n for n in (frames_best, "caps-dense", "caps-bm25", "vlemb") if n in raw]
+    dialogue = [n for n in ("subs-bm25", "subs-dense", "cues-bm25") if n in raw]
+    fusions = {
+        "rrf-base": {frames_best: 1, "subs-bm25": 1, "subs-dense": 1},
+        "rrf-w2": {frames_best: 2, "subs-bm25": 1, "subs-dense": 1},
+        "rrf-all": dict.fromkeys(visual + dialogue, 1),
+    }
+    for fname, w in fusions.items():
+        runs[fname] = {}
+        for qi, q in enumerate(qs):
+            runs[fname][q["id"]] = probe.nms(fuse_rrf({n: deep[n][qi] for n in w if n in deep}, w), k=args.keep)
+    runs["maxz-all"] = {q["id"]: probe.nms(fuse_maxz({n: raw[n][qi] for n in raw}, visual + dialogue), k=args.keep)
+                        for qi, q in enumerate(qs)}
+    if qa:
+        runs["routed"], runs["routed+title"] = {}, {}
+        for qi, q in enumerate(qs):
+            kind = qa[q["id"]]["type"]
+            names = dialogue if kind == "dialogue" else visual if kind == "visual" else visual + dialogue
+            fused = fuse_rrf({n: deep[n][qi] for n in names}, dict.fromkeys(names, 1))
+            runs["routed"][q["id"]] = probe.nms(fused, k=args.keep)
+            only = titled_item(q["text"])
+            runs["routed+title"][q["id"]] = probe.nms([c for c in fused if only is None or c[1] == only],
+                                                      k=args.keep)
+    (PRIVATE / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
+    print(f"runs.json: {len(runs)} variants x {len(qs)} queries: {', '.join(runs)}")
+    return 0
+
+
+# --------------------------------------------------------------------------- report (variants as rows)
+
+def cmd_report2(args) -> int:
+    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    pool = probe.load_yaml(PRIVATE / "pool.yaml")
+    qs = queries()
+    field = args.judge
+
+    def first_hit(v, qid):
+        for rank, r in enumerate(runs[v].get(qid, [])[:args.depth], 1):
+            c = probe.match(pool.get(qid, []), r)
+            val = c.get(field) if c else None
+            if val is True:
+                return rank
+            if val is None:
+                return "?"
+        return None
+
+    sets = {"A (tune)": [q for q in qs if q.get("set", "A") == "A"],
+            "B (held out)": [q for q in qs if q.get("set") == "B"]}
+    cats = sorted({q["category"] for q in qs})
+    head = ["variant"] + [f"{s} hits/{len(g)} (MRR)" for s, g in sets.items()] + \
+           [f"{c} (A+B)" for c in cats] + ["unsettled"]
+    lines = ["# Direction probe, phase 2 (private)", "",
+             f"Judge: {'user' if field == 'verdict' else 'local VLM (Qwen3-VL-4B), a proxy'}; top {args.depth}. "
+             "Tune on A, read B. Directional only.", "",
+             "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
+    rows = []
+    for v in runs:
+        r = {q["id"]: first_hit(v, q["id"]) for q in qs}
+        cells = []
+        for g in sets.values():
+            hits = [r[q["id"]] for q in g if isinstance(r[q["id"]], int)]
+            cells.append(f"{len(hits)} ({sum(1 / h for h in hits) / max(1, len(g)):.2f})")
+        for c in cats:
+            g = [q for q in qs if q["category"] == c]
+            cells.append(f"{sum(isinstance(r[q['id']], int) for q in g)}/{len(g)}")
+        cells.append(str(sum(x == "?" for x in r.values())))
+        b = sum(isinstance(r[q["id"]], int) for q in sets["B (held out)"])
+        rows.append((b, f"| {v} | " + " | ".join(cells) + " |"))
+    lines += [row for _, row in sorted(rows, key=lambda x: -x[0])]
+    (PRIVATE / "report2.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
+    return 0
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    sub.add_parser("decode")
+    sub.add_parser("shots")
+    e = sub.add_parser("embed")
+    e.add_argument("--model", choices=["b16", "so400m", "pe"], default="b16")
+    e.add_argument("--batch", type=int, default=64)
+    for name in ("caption", "vlembed"):
+        c = sub.add_parser(name)
+        c.add_argument("--batch", type=int, default=8)
+        c.add_argument("--frames", type=int, default=3 if name == "caption" else 4)
+        c.add_argument("--max-temp", type=int, default=85)
+        c.add_argument("--max-mem", type=int, default=7400)
+        c.add_argument("--max-minutes", type=float, default=240)
+    sub.add_parser("analyze")
+    s = sub.add_parser("search2")
+    s.add_argument("--keep", type=int, default=100, help="results kept per variant (pool uses top 10)")
+    s.add_argument("--frames-best", default="f1-b16", help="frame producer used inside fusions")
+    r = sub.add_parser("report2")
+    r.add_argument("--judge", choices=["ai", "verdict"], default="ai")
+    r.add_argument("--depth", type=int, default=10)
+    args = ap.parse_args()
+    return {"decode": cmd_decode, "shots": cmd_shots, "embed": cmd_embed, "caption": cmd_caption,
+            "vlembed": cmd_vlembed, "analyze": cmd_analyze, "search2": cmd_search2,
+            "report2": cmd_report2}[args.cmd](args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
