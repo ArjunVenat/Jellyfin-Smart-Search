@@ -195,8 +195,9 @@ def parse_srt(path: Path) -> list[dict]:
 
 
 def windows(cues: list[dict], size: int = 3) -> list[dict]:
-    """Sliding windows of `size` consecutive cues, stride 1; timestamp = first cue's start."""
-    return [{"start": cues[i]["start"], "text": " ".join(c["text"] for c in cues[i:i + size])}
+    """Sliding windows of `size` consecutive cues, stride 1; timestamp = first cue's start, plus end."""
+    return [{"start": cues[i]["start"], "end": cues[min(i + size, len(cues)) - 1]["end"],
+             "text": " ".join(c["text"] for c in cues[i:i + size])}
             for i in range(max(1, len(cues) - size + 1))]
 
 
@@ -219,13 +220,16 @@ def cmd_subs(_args) -> int:
 
 # --------------------------------------------------------------------------- search
 
-def nms(cands: list[tuple[float, str, float]], k: int = TOP_K) -> list[dict]:
-    """cands: (score, item, t). Keep the best, drop others within NMS_S in the same item."""
+def nms(cands: list[tuple], k: int = TOP_K) -> list[dict]:
+    """cands: (score, item, t[, end]). Keep the best, drop others within NMS_S in the same item.
+    `end` (subtitle windows) is where the matched text stops: a hit may be said well after t."""
     picked: list[dict] = []
-    for score, item, t in sorted(cands, key=lambda c: -c[0]):
+    for score, item, t, *end in sorted(cands, key=lambda c: -c[0]):
         if any(p["item"] == item and abs(p["t"] - t) < NMS_S for p in picked):
             continue
         picked.append({"item": item, "t": round(t, 2), "score": float(score)})
+        if end and end[0] is not None:
+            picked[-1]["end"] = round(end[0], 2)
         if len(picked) == k:
             break
     return picked
@@ -251,16 +255,16 @@ def subs_candidates(qs: list[dict]) -> tuple[list[list[tuple]], list[list[tuple]
     for it in items():
         for w, e in zip(json.loads((DATA / f"subs-{it['id']}.json").read_text(encoding="utf-8")),
                         np.load(DATA / f"subs-dense-{it['id']}.npy").astype(np.float32)):
-            wins.append((it["id"], w["start"], w["text"]))
+            wins.append((it["id"], w["start"], w["text"], w["end"]))
             dense.append(e)
     bm25 = BM25Okapi([tokens(w[2]) or ["_"] for w in wins])  # one index over all items
     dense = np.stack(dense)
     bm, de = [], []
     for qi, q in enumerate(qs):
         s = bm25.get_scores(tokens(q["text"]))
-        bm.append([(s[j], wins[j][0], wins[j][1]) for j in np.argsort(-s)[:400] if s[j] > 0])
+        bm.append([(s[j], wins[j][0], wins[j][1], wins[j][3]) for j in np.argsort(-s)[:400] if s[j] > 0])
         d = dense @ qv[qi]
-        de.append([(d[j], wins[j][0], wins[j][1]) for j in np.argsort(-d)[:400]])
+        de.append([(d[j], wins[j][0], wins[j][1], wins[j][3]) for j in np.argsort(-d)[:400]])
     return bm, de
 
 
@@ -273,8 +277,8 @@ def rrf(lists: list[list[dict]], k: int = 60) -> list[dict]:
             key = (r["item"], int(r["t"] // NMS_S))
             score[key] += 1 / (k + rank + 1)
             if key not in when or rank < when[key][0]:
-                when[key] = (rank, r["t"])
-    return nms([(s, key[0], when[key][1]) for key, s in score.items()])
+                when[key] = (rank, r["t"], r.get("end"))
+    return nms([(s, key[0], when[key][1], when[key][2]) for key, s in score.items()])
 
 
 def cmd_search(_args) -> int:
@@ -313,22 +317,36 @@ def cmd_pool(args) -> int:
     if (PRIVATE / "pool.yaml").exists():  # keep earlier verdicts if re-pooling
         for qid, clips in (load_yaml(PRIVATE / "pool.yaml") or {}).items():
             for c in clips:
-                old[(qid, c["item"], c["t"])] = {k: c.get(k) for k in VERDICT_FIELDS}
+                old[(qid, c["item"], c["t"])] = {k: c[k] for k in (*VERDICT_FIELDS, "end") if k in c}
     rng = random.Random(args.seed)
     pool = {}
     for q in queries():
         clips: list[dict] = []
         for v in runs.values():
             for r in v.get(q["id"], [])[:args.depth]:
-                if not any(c["item"] == r["item"] and abs(c["t"] - r["t"]) < POOL_MERGE_S for c in clips):
-                    clips.append({"item": r["item"], "t": r["t"]})
+                c = match(clips, r)
+                if c is None:
+                    clips.append({"item": r["item"], "t": r["t"], "end": clip_end(r)})
+                else:  # the judged clip must cover everything merged into it
+                    c["end"] = max(c["end"], clip_end(r))
         rng.shuffle(clips)
         for c in clips:
-            c.update(old.get((q["id"], c["item"], c["t"]), dict.fromkeys(VERDICT_FIELDS)))
+            prev = old.get((q["id"], c["item"], c["t"]), {})
+            c.update({k: prev.get(k) for k in VERDICT_FIELDS})
+            if prev and prev.get("end", c["t"] + JUDGE_AFTER_S) < c["end"]:  # span grew: judge again
+                c.update(dict.fromkeys(VERDICT_FIELDS))
         pool[q["id"]] = clips
     (PRIVATE / "pool.yaml").write_text(yaml.safe_dump(pool, sort_keys=False), encoding="utf-8")
     print(f"pool.yaml: {sum(len(c) for c in pool.values())} clips over {len(pool)} queries")
     return 0
+
+
+JUDGE_LEAD_S, JUDGE_AFTER_S, JUDGE_MAX_S = 2.0, 6.0, 20.0
+
+
+def clip_end(r: dict) -> float:
+    """A judged clip runs from t - 2 s to here: 6 s past t, or 1 s past a subtitle window's end."""
+    return round(min(max(r["t"] + JUDGE_AFTER_S, r.get("end", 0) + 1.0), r["t"] + JUDGE_MAX_S), 2)
 
 
 def match(clips: list[dict], r: dict) -> dict | None:
@@ -395,7 +413,8 @@ def cmd_judge(args) -> int:
         length = args.length
         while True:
             start = max(0.0, c["t"] - args.lead)
-            subprocess.call([mpv, f"--start={start}", f"--end={start + length}", "--force-window",
+            end = max(start + length, c.get("end", 0))
+            subprocess.call([mpv, f"--start={start}", f"--end={end}", "--force-window",
                              "--really-quiet", f"--title={qid}: {qs[qid]['text']}",
                              f"--osd-playing-msg={qs[qid]['text']}", "--osd-duration=4000",
                              str(paths[c["item"]])])
@@ -417,12 +436,12 @@ def cmd_judge(args) -> int:
 
 # --------------------------------------------------------------------------- AI judge (local VLM)
 
-VLM = "Qwen/Qwen3-VL-8B-Instruct"
+VLMS = {"4b": "Qwen/Qwen3-VL-4B-Instruct", "8b": "Qwen/Qwen3-VL-8B-Instruct"}
 AI_PROMPT = """You are judging one result of a video search over films and TV episodes.
 
 Search query: "{query}"
 
-Above are {n} frames, in order, sampled every 2 seconds from an 8-second clip at the result.
+Above are {n} frames, in order, sampled every 2 seconds across the clip at the result.
 Subtitles (dialogue and sound cues) during the clip:
 {subs}
 
@@ -433,11 +452,11 @@ a merely similar mood, place or character is not enough.
 Reply with JSON only: {{"verdict": "yes" or "no", "reason": "at most 15 words"}}"""
 
 
-def clip_frames(path: Path, t: float, lead: float = 2.0, length: float = 8.0) -> list:
-    """Frames every 2 s across [t - lead, t - lead + length), 640 px wide, aspect kept. In memory only."""
+def clip_frames(path: Path, t: float, width: int = 448, lead: float = 2.0, length: float = 8.0) -> list:
+    """Frames every 2 s across [t - lead, t - lead + length), 16:9 box, aspect kept. In memory only."""
     from PIL import Image
     start = max(0.0, t - lead)
-    w, h = 640, 360
+    w, h = width, width * 9 // 16 // 2 * 2
     cmd = ["ffmpeg", "-v", "error", "-ss", f"{start:.2f}", "-i", str(path), "-t", f"{length:.2f}",
            "-an", "-sn", "-vf", f"fps=1/{FRAME_EVERY_S},scale={w}:{h}:force_original_aspect_ratio=decrease,"
            f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
@@ -446,29 +465,65 @@ def clip_frames(path: Path, t: float, lead: float = 2.0, length: float = 8.0) ->
     return [Image.frombytes("RGB", (w, h), raw[k * w * h * 3:(k + 1) * w * h * 3]) for k in range(n)]
 
 
+def gpu_state() -> tuple[int, int]:
+    """(temperature C, memory used MiB) from nvidia-smi."""
+    out = subprocess.run(["nvidia-smi", "--query-gpu=temperature.gpu,memory.used",
+                          "--format=csv,noheader,nounits"], capture_output=True, text=True).stdout
+    temp, mem = (int(float(x)) for x in out.strip().splitlines()[0].split(","))
+    return temp, mem
+
+
 def cmd_aijudge(args) -> int:
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    os.environ.setdefault("USE_HUB_KERNELS", "NO")  # hub kernels need Triton, absent on Windows
     import torch
     from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3VLForConditionalGeneration
     pool = load_yaml(PRIVATE / "pool.yaml")
+    if args.reset:
+        for c in (c for cl in pool.values() for c in cl):
+            c["ai"] = c["ai_why"] = None
+        save_pool(pool)
     runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
     qs = {q["id"]: q for q in queries()}
     its = {it["id"]: it for it in items()}
     cues = {k: parse_srt(it["subs_path"]) for k, it in its.items()}
+    vlm = VLMS[args.vlm]
     model = Qwen3VLForConditionalGeneration.from_pretrained(
-        VLM, device_map="cuda", quantization_config=BitsAndBytesConfig(
+        vlm, device_map="cuda", use_kernels=False, quantization_config=BitsAndBytesConfig(
             load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)).eval()
-    proc = AutoProcessor.from_pretrained(VLM)
+    proc = AutoProcessor.from_pretrained(vlm)
     todo = [x for x in ordered(runs, pool, args.depth) if x[2][x[1]]["ai"] is None]
+
+    def fetch(k):
+        c = todo[k][2][todo[k][1]]
+        return clip_frames(its[c["item"]]["path"], c["t"], args.width,
+                           length=c.get("end", c["t"] + JUDGE_AFTER_S) - c["t"] + JUDGE_LEAD_S)
+
+    ex = ThreadPoolExecutor(1)  # read the next clip from the NAS while the model judges this one
+    ahead: dict = {}
     done = skipped = failed = 0
     t0 = time.time()
-    for qid, i, clips, ranks in todo:
+    stop_reason = ""
+    temp = mem = 0
+    for k, (qid, i, clips, ranks) in enumerate(todo):
         c = clips[i]
         if args.cut and not still_needed(runs, qid, clips, ranks, i, "ai"):
             skipped += 1
+            ahead.pop(k, None)
             continue
-        lo, hi = c["t"] - 2.0, c["t"] + 6.0
+        temp, mem = gpu_state()
+        if temp >= args.max_temp or mem >= args.max_mem:
+            stop_reason = f"GPU {temp} C / {mem} MiB over the limit ({args.max_temp} C / {args.max_mem} MiB)"
+            break
+        if time.time() - t0 > args.max_minutes * 60:
+            stop_reason = f"time limit {args.max_minutes} min"
+            break
+        frames = (ahead.pop(k) if k in ahead else ex.submit(fetch, k)).result()
+        if k + 1 < len(todo):
+            ahead[k + 1] = ex.submit(fetch, k + 1)
+        lo, hi = c["t"] - JUDGE_LEAD_S, c.get("end", c["t"] + JUDGE_AFTER_S)
         subs = "\n".join(f"- {x['text']}" for x in cues[c["item"]] if x["end"] > lo and x["start"] < hi)
-        frames = clip_frames(its[c["item"]]["path"], c["t"])
         content = [{"type": "image", "image": f} for f in frames]
         content.append({"type": "text", "text": AI_PROMPT.format(
             query=qs[qid]["text"], n=len(frames), subs=subs or "(none)")})
@@ -488,12 +543,15 @@ def cmd_aijudge(args) -> int:
         done += 1
         if done % 10 == 0:
             save_pool(pool)
-            rate = (time.time() - t0) / done
-            print(f"  {done} judged, {skipped} skipped, {failed} unparsed; {rate:.1f}s/clip", flush=True)
+            print(f"  {done} judged, {skipped} skipped, {failed} unparsed; "
+                  f"{(time.time() - t0) / done:.1f}s/clip; GPU {temp} C {mem} MiB", flush=True)
+    ex.shutdown(cancel_futures=True)
     save_pool(pool)
+    left = sum(c["ai"] is None for cl in pool.values() for c in cl)
     # Counts only: reasons describe the media and stay in the private pool file.
-    print(f"AI judged {done}, skipped {skipped} as unneeded, {failed} unparsed, "
-          f"{time.time() - t0:.0f}s total.")
+    print(f"{'STOPPED: ' + stop_reason + '. ' if stop_reason else ''}AI ({args.vlm}) judged {done}, "
+          f"skipped {skipped} as unneeded, {failed} unparsed, {time.time() - t0:.0f}s; "
+          f"{left} pooled clips have no AI verdict. Rerun to resume.")
     return 0
 
 
@@ -632,7 +690,7 @@ def cmd_report(args) -> int:
     if any(c.get("verdict") is not None for c in clips):
         lines += section("verdict", "the user")
     if any(c.get("ai") is not None for c in clips):
-        lines += section("ai", f"a local VLM ({VLM}, 4-bit): a proxy, not ground truth")
+        lines += section("ai", "a local VLM (Qwen3-VL, 4-bit): a proxy, not ground truth")
     both = [c for c in clips if c.get("verdict") is not None and c.get("ai") is not None]
     if both:
         tp = sum(c["verdict"] and c["ai"] for c in both)
@@ -670,6 +728,12 @@ def main() -> int:
     a = sub.add_parser("aijudge")
     a.add_argument("--depth", type=int, default=TOP_K)
     a.add_argument("--cut", action="store_true", help="skip clips past each variant's first AI hit")
+    a.add_argument("--vlm", choices=list(VLMS), default="4b")
+    a.add_argument("--width", type=int, default=448, help="frame width fed to the VLM")
+    a.add_argument("--reset", action="store_true", help="clear earlier AI verdicts first")
+    a.add_argument("--max-temp", type=int, default=85, help="stop (resumable) at this GPU temperature")
+    a.add_argument("--max-mem", type=int, default=7400, help="stop at this GPU MiB (8 GB card spills past it)")
+    a.add_argument("--max-minutes", type=float, default=90)
     lt = sub.add_parser("latency")
     lt.add_argument("--threads", type=int, default=0, help="torch CPU threads (0 = default)")
     rp = sub.add_parser("report")
