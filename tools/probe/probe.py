@@ -9,10 +9,14 @@ and reports per variant. Directional only; decisions stay with the ADR-004 eval.
   python probe.py subs                    # subtitle windows: BM25 + dense embeddings
   python probe.py search                  # every query through every variant -> runs.json
   python probe.py pool                    # dedupe + shuffle top 10s -> pool.yaml (variants hidden)
-  python probe.py judge                   # run in your own terminal: mpv + y/n, resumable
-  python probe.py report                  # -> docs/private/probe/report.md
+  python probe.py judge [--depth 5]       # run in your own terminal: mpv + y/n, resumable;
+                                          #   skips clips that cannot change any variant's first hit
+  python probe.py aijudge                 # local VLM judges every pooled clip (proxy for the user)
+  python probe.py latency                 # CPU query-time cost per variant -> latency.md
+  python probe.py report [--depth N]      # -> docs/private/probe/report.md (user, AI, agreement)
 
-Media, frames and subtitle text stay on this machine; nothing here is uploaded.
+Media, frames and subtitle text stay on this machine; nothing here is uploaded. The AI judge
+runs locally and its reasons stay in the private pool file.
 """
 from __future__ import annotations
 
@@ -23,6 +27,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 from collections import defaultdict
 from pathlib import Path
 
@@ -299,14 +304,16 @@ def cmd_search(_args) -> int:
 
 # --------------------------------------------------------------------------- pool / judge
 
+VERDICT_FIELDS = ("verdict", "ai", "ai_why")
+
+
 def cmd_pool(args) -> int:
     runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
     old = {}
     if (PRIVATE / "pool.yaml").exists():  # keep earlier verdicts if re-pooling
         for qid, clips in (load_yaml(PRIVATE / "pool.yaml") or {}).items():
             for c in clips:
-                if c.get("verdict") is not None:
-                    old[(qid, c["item"], c["t"])] = c["verdict"]
+                old[(qid, c["item"], c["t"])] = {k: c.get(k) for k in VERDICT_FIELDS}
     rng = random.Random(args.seed)
     pool = {}
     for q in queries():
@@ -317,28 +324,74 @@ def cmd_pool(args) -> int:
                     clips.append({"item": r["item"], "t": r["t"]})
         rng.shuffle(clips)
         for c in clips:
-            c["verdict"] = old.get((q["id"], c["item"], c["t"]))
+            c.update(old.get((q["id"], c["item"], c["t"]), dict.fromkeys(VERDICT_FIELDS)))
         pool[q["id"]] = clips
     (PRIVATE / "pool.yaml").write_text(yaml.safe_dump(pool, sort_keys=False), encoding="utf-8")
-    print(f"pool.yaml: {sum(len(c) for c in pool.values())} clips to judge over {len(pool)} queries")
+    print(f"pool.yaml: {sum(len(c) for c in pool.values())} clips over {len(pool)} queries")
     return 0
 
 
+def match(clips: list[dict], r: dict) -> dict | None:
+    """The pooled clip a run result was merged into (same rule as pooling)."""
+    return next((c for c in clips if c["item"] == r["item"] and abs(c["t"] - r["t"]) < POOL_MERGE_S), None)
+
+
+def clip_ranks(runs: dict, qid: str, clips: list[dict], depth: int) -> list[dict[str, int]]:
+    """For each pooled clip: {variant: rank} over the variants that returned it within depth."""
+    ranks = [{} for _ in clips]
+    for v, rs in runs.items():
+        for rank, r in enumerate(rs.get(qid, [])[:depth], 1):
+            c = match(clips, r)
+            if c is not None:
+                ranks[clips.index(c)].setdefault(v, rank)
+    return ranks
+
+
+def still_needed(runs: dict, qid: str, clips: list[dict], ranks: list[dict], i: int, field: str) -> bool:
+    """A clip matters only if some variant returning it has no confirmed hit ranked above it.
+    Hits@k and first-hit rank never look past a variant's first hit, so the rest can be skipped."""
+    for v, rank in ranks[i].items():
+        above = [clips[j] for j in range(len(clips)) if 0 < ranks[j].get(v, 10**9) < rank]
+        if not any(c.get(field) is True for c in above):
+            return True
+    return False
+
+
+def ordered(runs: dict, pool: dict, depth: int) -> list[tuple[str, int, list, list]]:
+    """Per query, clips by best rank across variants (ties keep the shuffled order). Variant hidden."""
+    out = []
+    for qid, clips in pool.items():
+        ranks = clip_ranks(runs, qid, clips, depth)
+        idx = sorted((i for i in range(len(clips)) if ranks[i]), key=lambda i: min(ranks[i].values()))
+        out += [(qid, i, clips, ranks) for i in idx]
+    return out
+
+
+def save_pool(pool: dict) -> None:
+    (PRIVATE / "pool.yaml").write_text(yaml.safe_dump(pool, sort_keys=False), encoding="utf-8")
+
+
 def cmd_judge(args) -> int:
-    path = PRIVATE / "pool.yaml"
-    pool = load_yaml(path)
+    pool = load_yaml(PRIVATE / "pool.yaml")
+    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
     qs = {q["id"]: q for q in queries()}
     paths = {it["id"]: it["path"] for it in items()}
     mpv = find_mpv()
-    todo = [(qid, c) for qid, clips in pool.items() for c in clips if c["verdict"] is None]
-    print(f"{len(todo)} clips left. Each plays ~{args.length}s and closes (q in mpv closes early).\n"
-          "Answer y = it shows/says what the query asks, n = not, r = replay, "
-          "l = replay 30 s, s = skip for now, q = save and quit.\n")
-    prev_q = None
-    for n, (qid, c) in enumerate(todo, 1):
+    todo = [x for x in ordered(runs, pool, args.depth) if x[2][x[1]]["verdict"] is None]
+    print(f"up to {len(todo)} clips (top {args.depth}); clips that can no longer change a variant's "
+          f"first hit are skipped as you go.\nEach plays ~{args.length}s and closes (q in mpv closes early). "
+          "y = it shows/says what the query asks, n = not, r = replay, l = replay 30 s, "
+          "s = skip for now, q = save and quit.\n")
+    prev_q, shown, skipped = None, 0, 0
+    for qid, i, clips, ranks in todo:
+        c = clips[i]
+        if not still_needed(runs, qid, clips, ranks, i, "verdict"):
+            skipped += 1
+            continue
         if qid != prev_q:
             print(f"\n=== {qid}: {qs[qid]['text']}")
             prev_q = qid
+        shown += 1
         length = args.length
         while True:
             start = max(0.0, c["t"] - args.lead)
@@ -346,7 +399,7 @@ def cmd_judge(args) -> int:
                              "--really-quiet", f"--title={qid}: {qs[qid]['text']}",
                              f"--osd-playing-msg={qs[qid]['text']}", "--osd-duration=4000",
                              str(paths[c["item"]])])
-            ans = input(f"[{n}/{len(todo)}] y/n/r/l/s/q? ").strip().lower()[:1]
+            ans = input(f"[{shown}, {skipped} skipped] y/n/r/l/s/q? ").strip().lower()[:1]
             if ans == "l":
                 length = 30
                 continue
@@ -357,9 +410,167 @@ def cmd_judge(args) -> int:
             break
         if ans in ("y", "n"):
             c["verdict"] = ans == "y"
-            path.write_text(yaml.safe_dump(pool, sort_keys=False), encoding="utf-8")
-    left = sum(c["verdict"] is None for clips in pool.values() for c in clips)
-    print(f"saved. {left} clips left.")
+            save_pool(pool)
+    print(f"saved. judged {shown}, skipped {skipped} as unneeded.")
+    return 0
+
+
+# --------------------------------------------------------------------------- AI judge (local VLM)
+
+VLM = "Qwen/Qwen3-VL-8B-Instruct"
+AI_PROMPT = """You are judging one result of a video search over films and TV episodes.
+
+Search query: "{query}"
+
+Above are {n} frames, in order, sampled every 2 seconds from an 8-second clip at the result.
+Subtitles (dialogue and sound cues) during the clip:
+{subs}
+
+Does this clip show, or contain the spoken line, that the query asks for? Paraphrased dialogue
+counts if the meaning is the same. The main thing the query describes must actually be present;
+a merely similar mood, place or character is not enough.
+
+Reply with JSON only: {{"verdict": "yes" or "no", "reason": "at most 15 words"}}"""
+
+
+def clip_frames(path: Path, t: float, lead: float = 2.0, length: float = 8.0) -> list:
+    """Frames every 2 s across [t - lead, t - lead + length), 640 px wide, aspect kept. In memory only."""
+    from PIL import Image
+    start = max(0.0, t - lead)
+    w, h = 640, 360
+    cmd = ["ffmpeg", "-v", "error", "-ss", f"{start:.2f}", "-i", str(path), "-t", f"{length:.2f}",
+           "-an", "-sn", "-vf", f"fps=1/{FRAME_EVERY_S},scale={w}:{h}:force_original_aspect_ratio=decrease,"
+           f"pad={w}:{h}:(ow-iw)/2:(oh-ih)/2", "-pix_fmt", "rgb24", "-f", "rawvideo", "pipe:1"]
+    raw = subprocess.run(cmd, capture_output=True, check=True).stdout
+    n = len(raw) // (w * h * 3)
+    return [Image.frombytes("RGB", (w, h), raw[k * w * h * 3:(k + 1) * w * h * 3]) for k in range(n)]
+
+
+def cmd_aijudge(args) -> int:
+    import torch
+    from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3VLForConditionalGeneration
+    pool = load_yaml(PRIVATE / "pool.yaml")
+    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    qs = {q["id"]: q for q in queries()}
+    its = {it["id"]: it for it in items()}
+    cues = {k: parse_srt(it["subs_path"]) for k, it in its.items()}
+    model = Qwen3VLForConditionalGeneration.from_pretrained(
+        VLM, device_map="cuda", quantization_config=BitsAndBytesConfig(
+            load_in_4bit=True, bnb_4bit_quant_type="nf4", bnb_4bit_compute_dtype=torch.bfloat16)).eval()
+    proc = AutoProcessor.from_pretrained(VLM)
+    todo = [x for x in ordered(runs, pool, args.depth) if x[2][x[1]]["ai"] is None]
+    done = skipped = failed = 0
+    t0 = time.time()
+    for qid, i, clips, ranks in todo:
+        c = clips[i]
+        if args.cut and not still_needed(runs, qid, clips, ranks, i, "ai"):
+            skipped += 1
+            continue
+        lo, hi = c["t"] - 2.0, c["t"] + 6.0
+        subs = "\n".join(f"- {x['text']}" for x in cues[c["item"]] if x["end"] > lo and x["start"] < hi)
+        frames = clip_frames(its[c["item"]]["path"], c["t"])
+        content = [{"type": "image", "image": f} for f in frames]
+        content.append({"type": "text", "text": AI_PROMPT.format(
+            query=qs[qid]["text"], n=len(frames), subs=subs or "(none)")})
+        inputs = proc.apply_chat_template([{"role": "user", "content": content}], tokenize=True,
+                                          add_generation_prompt=True, return_dict=True,
+                                          return_tensors="pt").to(model.device)
+        with torch.no_grad():
+            out = model.generate(**inputs, max_new_tokens=60, do_sample=False)
+        reply = proc.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
+        m = re.search(r'"verdict"\s*:\s*"(yes|no)"', reply, re.I)
+        if not m:
+            failed += 1
+            continue
+        why = re.search(r'"reason"\s*:\s*"([^"]*)"', reply)
+        c["ai"] = m.group(1).lower() == "yes"
+        c["ai_why"] = why.group(1) if why else ""
+        done += 1
+        if done % 10 == 0:
+            save_pool(pool)
+            rate = (time.time() - t0) / done
+            print(f"  {done} judged, {skipped} skipped, {failed} unparsed; {rate:.1f}s/clip", flush=True)
+    save_pool(pool)
+    # Counts only: reasons describe the media and stay in the private pool file.
+    print(f"AI judged {done}, skipped {skipped} as unneeded, {failed} unparsed, "
+          f"{time.time() - t0:.0f}s total.")
+    return 0
+
+
+# --------------------------------------------------------------------------- latency (CPU)
+
+def cmd_latency(args) -> int:
+    """Query-time cost on CPU (ADR-002 serves queries from a CPU service). Indexing is not timed."""
+    import platform
+    import statistics as st
+    import torch
+    from rank_bm25 import BM25Okapi
+    from sentence_transformers import SentenceTransformer
+    torch.set_num_threads(args.threads) if args.threads else None
+    qs = [q["text"] for q in queries()]
+
+    def timed(fn, reps=1):
+        out = []
+        for q in qs:
+            fn(q)  # warm caches for this shape
+            t = time.perf_counter()
+            for _ in range(reps):
+                fn(q)
+            out.append((time.perf_counter() - t) / reps * 1000)
+        return out
+
+    def stats(ms):
+        ms = sorted(ms)
+        return f"{st.median(ms):.1f} | {ms[int(0.95 * (len(ms) - 1))]:.1f}"
+
+    def top(scores, k=400):
+        idx = np.argpartition(-scores, min(k, len(scores) - 1))[:k]
+        return idx[np.argsort(-scores[idx])]
+
+    rows = []
+    for name, hf in IMAGE_MODELS.items():
+        from transformers import AutoModel, AutoProcessor
+        t = time.perf_counter()
+        model = AutoModel.from_pretrained(hf, dtype=torch.float32).eval()
+        proc = AutoProcessor.from_pretrained(hf)
+        load_s = time.perf_counter() - t
+        emb = np.concatenate([np.load(DATA / f"frames-{name}-{it['id']}.npy") for it in items()]).astype(np.float32)
+
+        def enc(q):
+            x = proc(text=[q.lower()], padding="max_length", max_length=64, truncation=True, return_tensors="pt")
+            with torch.no_grad():
+                return as_tensor(model.get_text_features(**x))[0].numpy()
+
+        qv = enc(qs[0])
+        qv = qv / np.linalg.norm(qv)
+        rows.append((f"frames-{name}: text encode", stats(timed(enc)), f"load {load_s:.1f}s"))
+        rows.append((f"frames-{name}: scan {len(emb)} x {emb.shape[1]} + top-k", stats(timed(lambda q: top(emb @ qv), 20)),
+                     f"{emb.nbytes / 2**20:.0f} MiB fp32"))
+        del model
+    t = time.perf_counter()
+    text = SentenceTransformer(TEXT_MODEL, device="cpu")
+    load_s = time.perf_counter() - t
+    wins = [w for it in items() for w in json.loads((DATA / f"subs-{it['id']}.json").read_text(encoding="utf-8"))]
+    dense = np.concatenate([np.load(DATA / f"subs-dense-{it['id']}.npy") for it in items()]).astype(np.float32)
+    bm25 = BM25Okapi([tokens(w["text"]) or ["_"] for w in wins])
+    rows.append(("subs-dense: text encode", stats(timed(lambda q: text.encode(TEXT_QUERY_PREFIX + q))),
+                 f"load {load_s:.1f}s"))
+    dv = text.encode(TEXT_QUERY_PREFIX + qs[0], normalize_embeddings=True)
+    rows.append((f"subs-dense: scan {len(dense)} + top-k", stats(timed(lambda q: top(dense @ dv), 20)), ""))
+    rows.append((f"subs-bm25: score {len(wins)} windows (rank_bm25, pure Python)",
+                 stats(timed(lambda q: top(bm25.get_scores(tokens(q))), 5)), ""))
+    fake = [[{"item": "x", "t": float(k * 11)} for k in range(200)] for _ in range(3)]
+    rows.append(("fused-rrf: fuse 3 x 200 + NMS", stats(timed(lambda q: rrf(fake), 5)), ""))
+    cpu = platform.processor() or platform.machine()
+    lines = ["# Direction probe: CPU query latency (private)", "",
+             f"CPU: {cpu}; torch threads: {torch.get_num_threads()}; {len(qs)} probe queries, "
+             "one query at a time, warm. Laptop CPU, not the homelab server.", "",
+             "| step | median ms | p95 ms | note |", "|---|---|---|---|"]
+    lines += [f"| {a} | {b} | {c} |" for a, b, c in rows]
+    lines += ["", "A query costs one text encode per model used plus the scans; fused = B/16 encode + "
+              "bge encode + three scans + fusion. Scans grow linearly with library size; encodes do not."]
+    (PRIVATE / "latency.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines))
     return 0
 
 
@@ -371,46 +582,64 @@ def cmd_report(args) -> int:
     pool = load_yaml(PRIVATE / "pool.yaml")
     qs = queries()
 
-    def verdict(qid, r):
-        for c in pool.get(qid, []):
-            if c["item"] == r["item"] and abs(c["t"] - r["t"]) < POOL_MERGE_S:
-                return c["verdict"]
-        return None
-
-    def first_hit(v, qid):
+    def first_hit(v, qid, field):
+        """Rank of the first hit; None = no hit; '?' = an unjudged clip comes before any hit."""
         for rank, r in enumerate(runs[v].get(qid, []), 1):
-            if verdict(qid, r):
+            c = match(pool.get(qid, []), r)
+            val = c.get(field) if c else None
+            if val is True:
                 return rank
+            if val is None:
+                return "?"
         return None
 
-    unjudged = sum(c["verdict"] is None for clips in pool.values() for c in clips)
+    def section(field: str, who: str) -> list[str]:
+        out = [f"## Judged by {who}", ""]
+        open_q = sum(first_hit(v, q["id"], field) == "?" for v in runs for q in qs)
+        if open_q:
+            out += [f"**{open_q} variant x query pairs not settled (an unjudged clip before any hit): "
+                    "counted as misses, marked ? below.**", ""]
+        groups = [("all", qs)]
+        for cat in sorted({q["category"] for q in qs}):
+            groups.append((cat, [q for q in qs if q["category"] == cat]))
+        for tag in sorted({t for q in qs for t in q.get("tags") or []}):
+            groups.append((f"tag:{tag}", [q for q in qs if tag in (q.get("tags") or [])]))
+        out += [f"### Queries with a hit in top {args.depth} (mean reciprocal rank of first hit)", "",
+                "| group | n | " + " | ".join(runs) + " |", "|---|---|" + "---|" * len(runs)]
+        for name, g in groups:
+            cells = []
+            for v in runs:
+                ranks = [first_hit(v, q["id"], field) for q in g]
+                ranks = [r for r in ranks if isinstance(r, int)]
+                cells.append(f"{len(ranks)} ({sum(1 / r for r in ranks) / len(g):.2f})")
+            out.append(f"| {name} | {len(g)} | " + " | ".join(cells) + " |")
+        out += ["", f"### Rank of first hit per query (- = none in top {args.depth})", "",
+                "| query | cat | tags | " + " | ".join(runs) + " |", "|---|---|---|" + "---|" * len(runs)]
+        for q in qs:
+            cells = [str(first_hit(v, q["id"], field) or "-") for v in runs]
+            out.append(f"| {q['id']} {q['text'][:50]} | {q['category']} | {','.join(q.get('tags') or [])} | "
+                       + " | ".join(cells) + " |")
+        return out + [""]
+
+    clips = [c for cl in pool.values() for c in cl]
     lines = ["# Direction probe report (private)", "",
              f"{len(qs)} agent-written queries, {len(runs)} variants, top {args.depth}. "
-             "Directional only: few queries, famous-moment bias, one judge.", ""]
-    if unjudged:
-        lines += [f"**{unjudged} pooled clips still unjudged: counted as misses.**", ""]
-    groups = [("all", qs)]
-    for cat in sorted({q["category"] for q in qs}):
-        groups.append((cat, [q for q in qs if q["category"] == cat]))
-    for tag in sorted({t for q in qs for t in q.get("tags") or []}):
-        groups.append((f"tag:{tag}", [q for q in qs if tag in (q.get("tags") or [])]))
-    lines += ["## Hits in top N (and mean reciprocal rank of first hit)", "",
-              "| group | n | " + " | ".join(runs) + " |", "|---|---|" + "---|" * len(runs)]
-    for name, g in groups:
-        cells = []
-        for v in runs:
-            ranks = [first_hit(v, q["id"]) for q in g]
-            mrr = sum(1 / r for r in ranks if r) / len(g)
-            cells.append(f"{sum(r is not None for r in ranks)} ({mrr:.2f})")
-        lines.append(f"| {name} | {len(g)} | " + " | ".join(cells) + " |")
-    lines += ["", "## Rank of first hit per query (- = none in top N)", "",
-              "| query | cat | tags | " + " | ".join(runs) + " |", "|---|---|---|" + "---|" * len(runs)]
-    for q in qs:
-        cells = [str(first_hit(v, q["id"]) or "-") for v in runs]
-        lines.append(f"| {q['id']} {q['text'][:50]} | {q['category']} | {','.join(q.get('tags') or [])} | "
-                     + " | ".join(cells) + " |")
-    lines += ["", "## Top-1 lands in the expected item", "",
-              "| variant | top-1 in expected item |", "|---|---|"]
+             "Directional only: few queries, famous-moment bias, one judge per section.", ""]
+    if any(c.get("verdict") is not None for c in clips):
+        lines += section("verdict", "the user")
+    if any(c.get("ai") is not None for c in clips):
+        lines += section("ai", f"a local VLM ({VLM}, 4-bit): a proxy, not ground truth")
+    both = [c for c in clips if c.get("verdict") is not None and c.get("ai") is not None]
+    if both:
+        tp = sum(c["verdict"] and c["ai"] for c in both)
+        fp = sum(not c["verdict"] and c["ai"] for c in both)
+        fn = sum(c["verdict"] and not c["ai"] for c in both)
+        agree = sum(c["verdict"] == c["ai"] for c in both)
+        lines += ["## AI judge vs user", "",
+                  f"{len(both)} clips judged by both: agree {agree}/{len(both)}; "
+                  f"AI said yes where the user said no: {fp}; AI said no where the user said yes: {fn}; "
+                  f"both yes: {tp}.", ""]
+    lines += ["## Top-1 lands in the expected item", "", "| variant | top-1 in expected item |", "|---|---|"]
     for v in runs:
         ok = sum(1 for q in qs if runs[v].get(q["id"]) and runs[v][q["id"]][0]["item"] == q.get("item"))
         lines.append(f"| {v} | {ok}/{len(qs)} |")
@@ -429,17 +658,24 @@ def main() -> int:
     sub.add_parser("search")
     p = sub.add_parser("pool")
     p.add_argument("--seed", type=int, default=20261220)
-    p.add_argument("--depth", type=int, default=TOP_K, help="pool each variant's top N (judge 5 first, then 10)")
+    p.add_argument("--depth", type=int, default=TOP_K, help="pool each variant's top N")
     j = sub.add_parser("judge")
+    j.add_argument("--depth", type=int, default=5, help="judge each variant's top N (5 first, then 10)")
     j.add_argument("--length", type=float, default=8.0)
     j.add_argument("--lead", type=float, default=2.0, help="start this many seconds before the hit")
+    a = sub.add_parser("aijudge")
+    a.add_argument("--depth", type=int, default=TOP_K)
+    a.add_argument("--cut", action="store_true", help="skip clips past each variant's first AI hit")
+    lt = sub.add_parser("latency")
+    lt.add_argument("--threads", type=int, default=0, help="torch CPU threads (0 = default)")
     rp = sub.add_parser("report")
     rp.add_argument("--depth", type=int, default=TOP_K)
     args = ap.parse_args()
     if not shutil.which("ffmpeg"):
         sys.exit("ffmpeg not on PATH")
     return {"frames": cmd_frames, "subs": cmd_subs, "search": cmd_search, "pool": cmd_pool,
-            "judge": cmd_judge, "report": cmd_report}[args.cmd](args)
+            "judge": cmd_judge, "aijudge": cmd_aijudge, "latency": cmd_latency,
+            "report": cmd_report}[args.cmd](args)
 
 
 if __name__ == "__main__":
