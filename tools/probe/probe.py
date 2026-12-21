@@ -619,6 +619,10 @@ def cmd_report(args) -> int:
             cells = [str(first_hit(v, q["id"], field) or "-") for v in runs]
             out.append(f"| {q['id']} {q['text'][:50]} | {q['category']} | {','.join(q.get('tags') or [])} | "
                        + " | ".join(cells) + " |")
+        dead = [q["id"] for q in qs if all(first_hit(v, q["id"], field) is None for v in runs)]
+        if dead:
+            out += ["", f"No variant hits: {', '.join(dead)}. Retrieval failure or a wrong query: "
+                    "check the query itself before reading anything into these."]
         return out + [""]
 
     clips = [c for cl in pool.values() for c in cl]
