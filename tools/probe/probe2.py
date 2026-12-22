@@ -12,6 +12,7 @@ pool / aijudge / report from probe.py work unchanged.
   python probe2.py analyze           # local LLM: query type, caption rewrite, visual parts
   python probe2.py search2           # all producers + fusions -> runs.json (top 100 kept)
   python probe2.py report2           # variants as rows, set A (tune) vs set B (held out)
+  python probe2.py viewer            # docs/private/probe/viewer.html: browse every result, thumbnails, verdicts
 
 Media, frames, captions and subtitle text stay on this machine.
 """
@@ -655,6 +656,258 @@ def cmd_report2(args) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- local viewer
+
+VIEW_DIR = PRIVATE / "viewer"
+THUMB_W, STRIP_N = 192, 5
+
+
+def cmd_viewer(args) -> int:
+    """Write docs/private/probe/viewer.html (+ viewer/ thumbnails) for the user to inspect results.
+
+    Everything is built from local caches; nothing is printed except counts."""
+    import html as _html
+    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    pool = probe.load_yaml(PRIVATE / "pool.yaml")
+    qs = queries()
+    its = {it["id"]: it for it in items()}
+    qa_path = PRIVATE / "qanalysis.json"
+    qa = json.loads(qa_path.read_text(encoding="utf-8")) if qa_path.exists() else {}
+    cues = {k: probe.parse_srt(it["subs_path"]) for k, it in its.items()}
+    caps = {k: (json.loads(p.read_text(encoding="utf-8")) if (p := DATA / f"captions-{k}.json").exists() else [])
+            for k in its}
+    frames = {k: frames1(k) for k in its}
+    ars = {k: aspect(it) for k, it in its.items()}
+    (VIEW_DIR).mkdir(exist_ok=True)
+    made = 0
+
+    def thumb(item: str, sec: int) -> str:
+        nonlocal made
+        fr = frames[item]
+        sec = max(0, min(sec, len(fr) - 1))
+        name = f"{item}-{sec:05d}.jpg"
+        path = VIEW_DIR / name
+        if not path.exists():
+            unsquash(fr[sec], ars[item], THUMB_W).save(path, quality=72)
+            made += 1
+        return f"viewer/{name}"
+
+    def strip(item: str, lo: float, hi: float) -> list[list]:
+        a, b = int(max(0, lo)), int(max(lo + 1, hi))
+        n = min(STRIP_N, b - a)
+        secs = sorted({a + round(i * (b - a - 1) / max(1, n - 1)) for i in range(n)})
+        return [[s, thumb(item, s)] for s in secs]
+
+    clips_out = {}  # qid -> list of clip dicts (index = pooled clip)
+    for q in qs:
+        out = []
+        for c in pool.get(q["id"], []):
+            lo = c["t"] - probe.JUDGE_LEAD_S
+            hi = c.get("end", c["t"] + probe.JUDGE_AFTER_S)
+            it = its[c["item"]]
+            out.append({
+                "item": c["item"], "t": c["t"], "lo": round(lo, 1), "hi": round(hi, 1),
+                "ai": c.get("ai"), "why": c.get("ai_why") or "", "user": c.get("verdict"),
+                "strip": strip(c["item"], lo, hi),
+                "subs": [[round(x["start"], 1), x["text"]] for x in cues[c["item"]] if x["end"] > lo and x["start"] < hi],
+                "caps": [[round(x["start"], 1), x["text"]] for x in caps[c["item"]] if x["end"] > lo and x["start"] < hi],
+                "mpv": f'mpv --start={max(0, lo):.1f} --end={hi:.1f} "{it["path"]}"',
+            })
+        clips_out[q["id"]] = out
+
+    results = {}  # variant -> qid -> [[clip index or -1, rank, score, item, t]]
+    for v, per_q in runs.items():
+        results[v] = {}
+        for q in qs:
+            rows = []
+            for rank, r in enumerate(per_q.get(q["id"], [])[:args.depth], 1):
+                c = probe.match(pool.get(q["id"], []), r)
+                idx = pool[q["id"]].index(c) if c else -1
+                rows.append([idx, rank, round(float(r.get("score", 0)), 4), r["item"], round(r["t"], 1)])
+            results[v][q["id"]] = rows
+
+    data = {
+        "queries": [{"id": q["id"], "set": q.get("set", "A"), "category": q["category"], "item": q["item"],
+                     "text": q["text"], "answer": q.get("answer", ""), "origin": q.get("origin", ""),
+                     "analysis": qa.get(q["id"])} for q in qs],
+        "items": {k: Path(it["file"]).stem for k, it in its.items()},
+        "variants": list(runs),
+        "clips": clips_out,
+        "results": results,
+        "depth": args.depth,
+    }
+    page = VIEWER_HTML.replace("/*DATA*/", json.dumps(data).replace("</", "<\\/"))
+    (PRIVATE / "viewer.html").write_text(page, encoding="utf-8")
+    n_clips = sum(len(v) for v in clips_out.values())
+    print(f"viewer.html: {len(qs)} queries, {len(runs)} variants, {n_clips} clips; {made} new thumbnails")
+    return 0
+
+
+VIEWER_HTML = r"""<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8"><title>Probe viewer (private)</title>
+<style>
+:root{--bg:#111418;--panel:#1a1f25;--line:#2a313a;--text:#e6e9ee;--mute:#8b95a3;--yes:#2fb36b;--no:#d9534f;--skip:#5b6573;--pend:#c9a227;--acc:#5aa9ff}
+*{box-sizing:border-box}body{margin:0;font:14px/1.45 system-ui,sans-serif;background:var(--bg);color:var(--text);display:flex;height:100vh}
+#side{width:300px;border-right:1px solid var(--line);overflow:auto;flex:none}
+#main{flex:1;overflow:auto;padding:18px 22px}
+h1{font-size:17px;margin:0 0 4px}h2{font-size:15px;margin:22px 0 8px}
+.mute{color:var(--mute)}.small{font-size:12px}
+#side .q{padding:7px 12px;border-bottom:1px solid var(--line);cursor:pointer}
+#side .q:hover,#side .q.on{background:var(--panel)}
+#side .q b{font-weight:600}
+.tag{display:inline-block;padding:0 6px;border-radius:9px;background:var(--line);font-size:11px;margin-right:4px}
+table{border-collapse:collapse;font-size:13px}td,th{border:1px solid var(--line);padding:3px 7px;text-align:left}
+th{background:var(--panel);position:sticky;top:0}
+td.n{text-align:right;font-variant-numeric:tabular-nums}
+tr.vrow:hover{background:var(--panel);cursor:pointer}
+.row{display:flex;gap:8px;overflow-x:auto;padding:4px 0 10px}
+.card{flex:none;width:200px;background:var(--panel);border:2px solid var(--line);border-radius:6px;padding:4px;cursor:pointer}
+.card.yes{border-color:var(--yes)}.card.no{border-color:var(--no)}.card.pend{border-color:var(--pend)}
+.card img{width:192px;display:block;border-radius:3px}
+.card .meta{display:flex;justify-content:space-between;font-size:12px;margin-top:3px}
+.badge{font-size:11px;padding:0 5px;border-radius:8px;color:#fff}
+.b-yes{background:var(--yes)}.b-no{background:var(--no)}.b-skip{background:var(--skip)}.b-pend{background:var(--pend);color:#111}
+.vlabel{font-weight:600;margin-top:10px}
+#detail{position:fixed;right:0;top:0;bottom:0;width:min(760px,60vw);background:#0d1014;border-left:1px solid var(--line);overflow:auto;padding:16px;display:none}
+#detail img{width:calc(20% - 4px);margin-right:4px;border-radius:3px;vertical-align:top}
+#detail .close{float:right;cursor:pointer;font-size:20px}
+pre{white-space:pre-wrap;background:var(--panel);padding:8px;border-radius:4px;font-size:12px}
+button{background:var(--line);color:var(--text);border:0;padding:4px 10px;border-radius:4px;cursor:pointer}
+.hit{color:var(--yes);font-weight:600}.miss{color:var(--mute)}.unk{color:var(--pend)}
+label{margin-right:12px}
+</style></head><body>
+<div id="side"></div><div id="main"></div><div id="detail"></div>
+<script>
+const D = /*DATA*/;
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const hms = t => { t = Math.max(0, Math.round(t)); const h = Math.floor(t/3600), m = Math.floor(t%3600/60), s = t%60;
+  return (h ? h + ":" + String(m).padStart(2,"0") : m) + ":" + String(s).padStart(2,"0"); };
+let judge = "ai";
+const verdict = c => c ? (judge === "ai" ? c.ai : c.user) : undefined;
+function state(qid, idx, firstHitRank, rank) {
+  if (idx < 0) return "skip";
+  const v = verdict(D.clips[qid][idx]);
+  if (v === true) return "yes"; if (v === false) return "no";
+  return (firstHitRank !== null && rank > firstHitRank) ? "skip" : "pend";
+}
+function firstHit(v, qid) {           // rank of first confirmed hit, "?" if an earlier clip is unjudged, null if none
+  for (const [idx, rank] of D.results[v][qid]) {
+    const val = idx >= 0 ? verdict(D.clips[qid][idx]) : null;
+    if (val === true) return rank; if (val == null) return "?";
+  }
+  return null;
+}
+function summary() {
+  const sets = {A: D.queries.filter(q => q.set === "A"), B: D.queries.filter(q => q.set === "B")};
+  const rows = D.variants.map(v => {
+    const r = {v};
+    for (const [s, qs] of Object.entries(sets)) {
+      const f = qs.map(q => firstHit(v, q.id));
+      r[s] = f.filter(x => typeof x === "number").length;
+      r[s + "mrr"] = f.reduce((a, x) => a + (typeof x === "number" ? 1 / x : 0), 0) / qs.length;
+      r[s + "unk"] = f.filter(x => x === "?").length;
+      r[s + "n"] = qs.length;
+    }
+    return r;
+  }).sort((a, b) => b.B - a.B || b.Bmrr - a.Bmrr);
+  return rows;
+}
+function renderSide(active) {
+  $("#side").innerHTML = `<div class="q ${active ? "" : "on"}" onclick="showOverview()"><b>Overview</b><div class="small mute">all variants, A vs B</div></div>` +
+    D.queries.map(q => {
+      const hits = D.variants.filter(v => typeof firstHit(v, q.id) === "number").length;
+      return `<div class="q ${active === q.id ? "on" : ""}" onclick="showQuery('${q.id}')">
+        <b>${q.id}</b> <span class="tag">${q.set}</span><span class="tag">${esc(q.category)}</span>
+        <span class="small ${hits ? "hit" : "miss"}">${hits}/${D.variants.length}</span>
+        <div class="small">${esc(q.text)}</div></div>`;
+    }).join("");
+}
+function judgeToggle() {
+  return `<div class="small" style="margin:6px 0 10px">Judge:
+    <label><input type="radio" name="j" ${judge === "ai" ? "checked" : ""} onchange="setJudge('ai')"> local AI</label>
+    <label><input type="radio" name="j" ${judge === "user" ? "checked" : ""} onchange="setJudge('user')"> yours (mpv)</label></div>`;
+}
+let current = null;
+function setJudge(j) { judge = j; current ? showQuery(current) : showOverview(); }
+function showOverview() {
+  current = null; renderSide(null); $("#detail").style.display = "none";
+  const rows = summary();
+  $("#main").innerHTML = `<h1>Direction probe: all variants</h1>
+    <div class="mute small">Hits = queries with a correct clip in the top ${D.depth}. MRR = mean of 1/rank of the first hit.
+    "?" = not settled (an earlier clip has no verdict). Sorted by held-out set B. Click a variant to see its misses.</div>
+    ${judgeToggle()}
+    <table><tr><th>variant</th><th>A hits</th><th>A MRR</th><th>A ?</th><th>B hits</th><th>B MRR</th><th>B ?</th></tr>
+    ${rows.map(r => `<tr class="vrow" onclick="showVariant('${r.v}')"><td>${r.v}</td>
+      <td class="n">${r.A}/${r.An}</td><td class="n">${r.Amrr.toFixed(2)}</td><td class="n">${r.Aunk || ""}</td>
+      <td class="n">${r.B}/${r.Bn}</td><td class="n">${r.Bmrr.toFixed(2)}</td><td class="n">${r.Bunk || ""}</td></tr>`).join("")}
+    </table>
+    <h2>Per query: first-hit rank by variant</h2>
+    <div style="overflow:auto"><table><tr><th>query</th>${D.variants.map(v => `<th class="small">${v}</th>`).join("")}</tr>
+    ${D.queries.map(q => `<tr><td><a href="#" onclick="showQuery('${q.id}');return false" style="color:var(--acc)">${q.id}</a> <span class="tag">${q.set}</span></td>
+      ${D.variants.map(v => { const f = firstHit(v, q.id);
+        return `<td class="n ${typeof f === "number" ? "hit" : f === "?" ? "unk" : "miss"}">${f ?? "–"}</td>`; }).join("")}</tr>`).join("")}
+    </table></div>`;
+}
+function showVariant(v) {
+  const miss = D.queries.filter(q => firstHit(v, q.id) === null);
+  $("#main").innerHTML = `<h1>${v}</h1><div class="mute small"><a href="#" onclick="showOverview();return false" style="color:var(--acc)">← overview</a></div>
+    <h2>No hit in top ${D.depth} (${miss.length})</h2>` +
+    miss.map(q => `<div class="vlabel"><a href="#" onclick="showQuery('${q.id}');return false" style="color:var(--acc)">${q.id}</a> ${esc(q.text)}</div>` + cards(v, q.id)).join("");
+}
+function cards(v, qid) {
+  const f = firstHit(v, qid), fr = typeof f === "number" ? f : null;
+  return `<div class="row">` + D.results[v][qid].map(([idx, rank, score, item, t]) => {
+    const c = idx >= 0 ? D.clips[qid][idx] : null, st = state(qid, idx, fr, rank);
+    const label = {yes: "yes", no: "no", skip: "not judged", pend: "pending"}[st];
+    return `<div class="card ${st}" onclick="showClip('${qid}',${idx},'${v}',${rank})">
+      ${c ? `<img loading="lazy" src="${c.strip[0][1]}">` : `<div class="small mute">not pooled</div>`}
+      <div class="meta"><span>#${rank} · ${esc(item)} ${hms(t)}</span><span class="badge b-${st}">${label}</span></div>
+      <div class="small mute">score ${score}</div></div>`;
+  }).join("") + `</div>`;
+}
+function showQuery(qid) {
+  current = qid; renderSide(qid); $("#detail").style.display = "none";
+  const q = D.queries.find(x => x.id === qid), a = q.analysis;
+  const order = [...D.variants].sort((x, y) => {
+    const fx = firstHit(x, qid), fy = firstHit(y, qid), k = f => typeof f === "number" ? f : f === "?" ? 50 : 99;
+    return k(fx) - k(fy);
+  });
+  $("#main").innerHTML = `<h1>${q.id} · ${esc(q.text)}</h1>
+    <div class="small"><span class="tag">set ${q.set}</span><span class="tag">${esc(q.category)}</span>
+      target item: <b>${esc(q.item)}</b> (${esc(D.items[q.item] || "")})</div>
+    <div class="small mute">Expected: ${esc(q.answer)} ${q.origin ? "· origin: " + esc(q.origin) : ""}</div>
+    ${a ? `<div class="small mute">LLM analysis: type <b>${esc(a.type)}</b> · caption rewrite “${esc(a.caption)}” · parts: ${a.parts.map(esc).join(" | ")}</div>` : ""}
+    ${judgeToggle()}
+    <div class="small mute">Variants ordered by first-hit rank. Border: green = judged correct, red = wrong, yellow = not judged yet, grey = not needed (below an earlier hit).</div>` +
+    order.map(v => { const f = firstHit(v, qid);
+      return `<div class="vlabel">${v} <span class="small ${typeof f === "number" ? "hit" : f === "?" ? "unk" : "miss"}">first hit: ${f ?? "none"}</span></div>` + cards(v, qid); }).join("");
+}
+function showClip(qid, idx, v, rank) {
+  if (idx < 0) return;
+  const c = D.clips[qid][idx];
+  const also = D.variants.flatMap(w => D.results[w][qid].filter(r => r[0] === idx).map(r => `${w} #${r[1]}`));
+  const el = $("#detail"); el.style.display = "block";
+  el.innerHTML = `<span class="close" onclick="this.parentNode.style.display='none'">×</span>
+    <h1>${esc(c.item)} ${hms(c.lo)}–${hms(c.hi)}</h1>
+    <div class="small mute">opened from ${v} #${rank} · query ${qid}</div>
+    <div style="margin:10px 0">${c.strip.map(([s, src]) => `<img src="${src}" title="${hms(s)}">`).join("")}</div>
+    <div class="small mute">${c.strip.map(([s]) => hms(s)).join(" · ")}</div>
+    <h2>Verdicts</h2>
+    <div>Local AI: <b class="${c.ai === true ? "hit" : c.ai === false ? "miss" : "unk"}">${c.ai === true ? "yes" : c.ai === false ? "no" : "none"}</b>
+      ${c.why ? `<div class="small">“${esc(c.why)}”</div>` : ""}</div>
+    <div>Yours: <b>${c.user === true ? "yes" : c.user === false ? "no" : "none"}</b></div>
+    <h2>Play it</h2><pre id="mpvcmd">${esc(c.mpv)}</pre>
+    <button onclick="navigator.clipboard.writeText(document.getElementById('mpvcmd').textContent)">Copy mpv command</button>
+    <h2>Returned by (${also.length})</h2><div class="small">${also.map(esc).join(" · ")}</div>
+    <h2>Subtitles in this span</h2>${c.subs.length ? `<pre>${c.subs.map(([s, t]) => hms(s) + "  " + esc(t)).join("\n")}</pre>` : `<div class="small mute">none</div>`}
+    <h2>Captions (local VLM) overlapping</h2>${c.caps.length ? `<pre>${c.caps.map(([s, t]) => hms(s) + "  " + esc(t)).join("\n")}</pre>` : `<div class="small mute">none</div>`}`;
+}
+showOverview();
+</script></body></html>
+"""
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -677,8 +930,10 @@ def main() -> int:
     r = sub.add_parser("report2")
     r.add_argument("--judge", choices=["ai", "verdict"], default="ai")
     r.add_argument("--depth", type=int, default=10)
+    w = sub.add_parser("viewer")
+    w.add_argument("--depth", type=int, default=10)
     args = ap.parse_args()
-    return {"decode": cmd_decode, "shots": cmd_shots, "embed": cmd_embed, "caption": cmd_caption,
+    return {"viewer": cmd_viewer, "decode": cmd_decode, "shots": cmd_shots, "embed": cmd_embed, "caption": cmd_caption,
             "vlembed": cmd_vlembed, "analyze": cmd_analyze, "search2": cmd_search2,
             "report2": cmd_report2}[args.cmd](args)
 

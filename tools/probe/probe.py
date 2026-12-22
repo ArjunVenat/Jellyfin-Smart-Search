@@ -533,6 +533,8 @@ def cmd_aijudge(args) -> int:
         with torch.no_grad():
             out = model.generate(**inputs, max_new_tokens=60, do_sample=False)
         reply = proc.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)[0]
+        del inputs, out
+        torch.cuda.empty_cache()  # clip lengths vary, so cached blocks pile up and trip the memory guard
         m = re.search(r'"verdict"\s*:\s*"(yes|no)"', reply, re.I)
         if not m:
             failed += 1
