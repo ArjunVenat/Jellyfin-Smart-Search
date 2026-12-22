@@ -6,7 +6,7 @@ pool / aijudge / report from probe.py work unchanged.
 
   python probe2.py decode            # one pass per item: frames at 1 fps + shot cuts (GPU decode)
   python probe2.py shots             # shot list (cuts merged into segments) per item
-  python probe2.py embed --model b16 --rate 1     # embed 1 fps frames (b16 | so400m | pe)
+  python probe2.py embed --model b16    # embed 1 fps frames (b16 | so400m | pe)
   python probe2.py caption           # local VLM caption per segment (long; guarded, resumable)
   python probe2.py vlembed           # Qwen3-VL-Embedding over segment frames (multi-frame)
   python probe2.py analyze           # local LLM: query type, caption rewrite, visual parts
@@ -251,10 +251,17 @@ def generate(model, proc, convs: list, max_new: int) -> list[str]:
     return proc.batch_decode(out[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True)
 
 
+MIN_FREE_RAM_GB = 4.0
+
+
 def guard(args, t0) -> str:
+    import psutil
     temp, mem = probe.gpu_state()
     if temp >= args.max_temp or mem >= args.max_mem:
         return f"GPU {temp} C / {mem} MiB over the limit"
+    free_gb = psutil.virtual_memory().available / 2**30
+    if free_gb < MIN_FREE_RAM_GB:
+        return f"system RAM low ({free_gb:.1f} GB free)"
     if time.time() - t0 > args.max_minutes * 60:
         return f"time limit {args.max_minutes} min"
     return ""
@@ -297,12 +304,20 @@ VL_EMB = "Qwen/Qwen3-VL-Embedding-2B"
 VL_QUERY_INSTRUCTION = "Retrieve the video segment that matches the description."
 
 
+VL_FRAMES, VL_FRAME_PX = 4, 336
+
+
 def load_vlemb():
+    import os
+    os.environ.setdefault("USE_HUB_KERNELS", "NO")  # hub kernels need Triton, absent on Windows
     import torch
     from huggingface_hub import hf_hub_download
     sys.path.insert(0, str(Path(hf_hub_download(VL_EMB, "scripts/qwen3_vl_embedding.py")).parent))
     from qwen3_vl_embedding import Qwen3VLEmbedder
-    return Qwen3VLEmbedder(VL_EMB, dtype=torch.bfloat16)
+    # Its defaults resample a frame list to 64 frames and let each grow to ~786k px; pin both to what we pass.
+    px = VL_FRAME_PX * VL_FRAME_PX
+    return Qwen3VLEmbedder(VL_EMB, dtype=torch.bfloat16, num_frames=VL_FRAMES, max_frames=VL_FRAMES,
+                           max_pixels=px, total_pixels=VL_FRAMES * px)
 
 
 def vl_vecs(emb, inputs: list[dict]) -> np.ndarray:
@@ -324,7 +339,7 @@ def cmd_vlembed(args) -> int:
         for i in range(len(vecs), len(segs), args.batch):
             if stop := guard(args, t0):
                 break
-            batch = [{"video": [unsquash(fr[j], ar, 336) for j in seg_frames(s, len(fr), args.frames)]}
+            batch = [{"video": [unsquash(fr[j], ar, VL_FRAME_PX) for j in seg_frames(s, len(fr), VL_FRAMES)]}
                      for s in segs[i:i + args.batch]]
             vecs += list(vl_vecs(emb, batch))
             if (i // args.batch) % 20 == 0:
@@ -651,7 +666,7 @@ def main() -> int:
     for name in ("caption", "vlembed"):
         c = sub.add_parser(name)
         c.add_argument("--batch", type=int, default=8)
-        c.add_argument("--frames", type=int, default=3 if name == "caption" else 4)
+        c.add_argument("--frames", type=int, default=3, help="frames per segment (caption only; vlembed uses VL_FRAMES)")
         c.add_argument("--max-temp", type=int, default=85)
         c.add_argument("--max-mem", type=int, default=7400)
         c.add_argument("--max-minutes", type=float, default=240)
