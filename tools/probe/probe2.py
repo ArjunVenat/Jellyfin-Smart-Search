@@ -10,6 +10,8 @@ pool / aijudge / report from probe.py work unchanged.
   python probe2.py caption           # local VLM caption per segment (long; guarded, resumable)
   python probe2.py vlembed           # Qwen3-VL-Embedding over segment frames (multi-frame)
   python probe2.py analyze           # local LLM: query type, caption rewrite, visual parts
+  python probe2.py audio             # CLAP embeddings of 5 s audio windows (streamed from the NAS)
+  python probe2.py soundq            # local LLM: what each query would sound like
   python probe2.py search2           # all producers + fusions -> runs.json (top 100 kept)
   python probe2.py report2           # variants as rows, set A (tune) vs set B (held out)
   python probe2.py rerank            # Qwen3-VL-Reranker over the top 20 of a few lists (run after search2)
@@ -357,6 +359,92 @@ def cmd_vlembed(args) -> int:
     return 0
 
 
+# --------------------------------------------------------------------------- audio (CLAP)
+
+CLAP_MODEL = "laion/larger_clap_general"
+CLAP_SR, CLAP_WIN_S, CLAP_HOP_S = 48000, 5.0, 2.5
+SOUND_PROMPT = """A user typed this query to find a moment in a film or TV episode:
+
+"{query}"
+
+In at most 12 words, describe what that moment would SOUND like (noises, music, voices; not visuals).
+If it has no distinctive sound, reply exactly: NONE"""
+
+
+def load_clap():
+    import torch
+    from transformers import ClapModel, ClapProcessor
+    model = ClapModel.from_pretrained(CLAP_MODEL).to(probe.device()).eval()
+    return model, ClapProcessor.from_pretrained(CLAP_MODEL), torch
+
+
+def cmd_audio(args) -> int:
+    """Stream each item's audio (mono 48 kHz) from the NAS and embed 5 s windows every 2.5 s."""
+    model, proc, torch = load_clap()
+    hop = int(CLAP_SR * CLAP_HOP_S)
+    for it in items():
+        out = DATA / f"clap-{it['id']}.npy"
+        if out.exists():
+            continue
+        t0 = time.time()
+        p = subprocess.Popen(["ffmpeg", "-v", "error", "-i", str(it["path"]), "-vn", "-ac", "1", "-ar", str(CLAP_SR),
+                              "-f", "f32le", "-"], stdout=subprocess.PIPE)
+        prev, wins, vecs = np.zeros(hop, np.float32), [], []
+
+        def flush():
+            if not wins:
+                return
+            inp = proc(audio=wins, sampling_rate=CLAP_SR, return_tensors="pt").to(probe.device())
+            with torch.no_grad():
+                v = model.get_audio_features(**inp)
+            v = v.pooler_output if hasattr(v, "pooler_output") else v
+            vecs.append(torch.nn.functional.normalize(v, dim=-1).float().cpu().numpy())
+            wins.clear()
+
+        while True:
+            buf = p.stdout.read(hop * 4)
+            if not buf:
+                break
+            cur = np.frombuffer(buf, np.float32)
+            if len(cur) < hop:
+                cur = np.pad(cur, (0, hop - len(cur)))
+            wins.append(np.concatenate([prev, cur]))
+            prev = cur
+            if len(wins) == 64:
+                flush()
+        flush()
+        p.wait()
+        E = np.concatenate(vecs)
+        np.save(out, E.astype(np.float16))
+        print(f"{it['id']}: {len(E)} audio windows in {time.time() - t0:.0f}s", flush=True)
+    return 0
+
+
+def clap_text(texts: list[str]) -> np.ndarray:
+    model, proc, torch = load_clap()
+    inp = proc(text=texts, return_tensors="pt", padding=True).to(probe.device())
+    with torch.no_grad():
+        v = model.get_text_features(**inp)
+    v = v.pooler_output if hasattr(v, "pooler_output") else v
+    out = torch.nn.functional.normalize(v, dim=-1).float().cpu().numpy()
+    del model
+    return out
+
+
+def cmd_soundq(_args) -> int:
+    model, proc = load_vlm()
+    qs = queries()
+    replies = []
+    for i in range(0, len(qs), 8):
+        batch = qs[i:i + 8]
+        replies += generate(model, proc, [[{"role": "user", "content": [
+            {"type": "text", "text": SOUND_PROMPT.format(query=q["text"])}]}] for q in batch], 40)
+    res = {q["id"]: (None if "NONE" in r.upper() else r.strip().strip('"')) for q, r in zip(qs, replies)}
+    (PRIVATE / "qsound.json").write_text(json.dumps(res, indent=1), encoding="utf-8")
+    print(f"sound rewrites: {sum(v is not None for v in res.values())}/{len(res)} queries have a distinctive sound")
+    return 0
+
+
 # --------------------------------------------------------------------------- query analysis (local LLM)
 
 ANALYZE_PROMPT = """A user typed this query to find a moment in a film or TV episode:
@@ -603,6 +691,18 @@ def cmd_search2(args) -> int:
         raw["vlemb"] = scan(qv, E, meta)
         del emb
 
+    # audio (CLAP)
+    if all((DATA / f"clap-{it['id']}.npy").exists() for it in items()):
+        E = np.concatenate([np.load(DATA / f"clap-{it['id']}.npy").astype(np.float32) for it in items()])
+        meta = [(it["id"], j * CLAP_HOP_S, j * CLAP_HOP_S + CLAP_WIN_S) for it in items()
+                for j in range(len(np.load(DATA / f"clap-{it['id']}.npy")))]
+        raw["clap"] = scan(clap_text(qtexts), E, meta)
+        qs_path = PRIVATE / "qsound.json"
+        if qs_path.exists():
+            snd = json.loads(qs_path.read_text(encoding="utf-8"))
+            qv = clap_text([snd.get(q["id"]) or q["text"] for q in qs])
+            raw["clap-snd"] = scan(qv, E, meta)
+
     # per-producer top lists, then fusions
     runs: dict[str, dict] = {}
     deep: dict[str, list[list[dict]]] = {}
@@ -616,6 +716,7 @@ def cmd_search2(args) -> int:
         "rrf-base": {frames_best: 1, "subs-bm25": 1, "subs-dense": 1},
         "rrf-w2": {frames_best: 2, "subs-bm25": 1, "subs-dense": 1},
         "rrf-all": dict.fromkeys(visual + dialogue, 1),
+        "rrf-w2+clap": {frames_best: 2, "subs-bm25": 1, "subs-dense": 1, "clap-snd": 1},
     }
     for fname, w in fusions.items():
         runs[fname] = {}
@@ -712,6 +813,48 @@ def verdict_of(c: dict | None, judge: str):
     return c.get(judge)
 
 
+# --------------------------------------------------------------------------- known-positive scoring
+
+def known_positives(pool: dict) -> dict[str, list[dict]]:
+    """Clips known correct: the user's yes, else the AI's yes (the user's no overrides the AI)."""
+    return {qid: [c for c in clips if verdict_of(c, "combined") is True] for qid, clips in pool.items()}
+
+
+def kp_rank(results: list[dict], pos: list[dict], depth: int) -> int | None:
+    for rank, r in enumerate(results[:depth], 1):
+        if any(c["item"] == r["item"] and abs(c["t"] - r["t"]) < probe.POOL_MERGE_S for c in pos):
+            return rank
+    return None
+
+
+def cmd_kpeval(args) -> int:
+    """Score every variant by where it ranks the known-correct clips (top 10 and top 100); prints counts only."""
+    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    pool = load_pool_v()
+    pos = known_positives(pool)
+    qs = [q for q in queries() if pos.get(q["id"])]
+    if args.category:
+        qs = [q for q in qs if q["category"] in args.category.split(",")]
+    variants = [v for v in runs if not args.only or any(v.startswith(p) for p in args.only.split(","))]
+    head = f"{len(qs)} queries with known positives" + (f" ({args.category})" if args.category else "")
+    lines = [f"## Known-positive scoring: {head}", "",
+             "| variant | R@1 | R@10 | R@100 | MRR@100 | median rank (found) |", "|---|---|---|---|---|---|"]
+    rows = []
+    for v in variants:
+        rk = [kp_rank(runs[v].get(q["id"], []), pos[q["id"]], 100) for q in qs]
+        found = sorted(r for r in rk if r)
+        rows.append((sum(1 / r for r in found) / max(1, len(qs)),
+                     f"| {v} | {sum(r == 1 for r in found)} | {sum(r <= 10 for r in found)} | {len(found)} | "
+                     f"{sum(1 / r for r in found) / max(1, len(qs)):.2f} | {found[len(found) // 2] if found else '-'} |"))
+    lines += [r for _, r in sorted(rows, key=lambda x: -x[0])]
+    out = "\n".join(lines)
+    if args.write:
+        with open(PRIVATE / "kpeval.md", "a", encoding="utf-8") as f:
+            f.write(f"\n<!-- {time.strftime('%Y-%m-%d %H:%M')} -->\n{out}\n")
+    print(out)
+    return 0
+
+
 # --------------------------------------------------------------------------- review (user, in mpv)
 
 def review_list(runs: dict, pool: dict, qs: list[dict], depth: int = 10) -> list[tuple[str, int, str]]:
@@ -785,8 +928,6 @@ def review_summary(pool: dict) -> int:
 # --------------------------------------------------------------------------- rerank (Qwen3-VL-Reranker)
 
 RERANK_MODEL = "Qwen/Qwen3-VL-Reranker-2B"
-RERANK_BASES = ("rrf-w2", "f1-b16", "routed")
-RERANK_DEPTH = 20
 RERANK_INSTRUCTION = ("Given a description of a moment in a film or TV episode, decide whether this clip "
                       "(its frames and subtitles) shows or says that moment.")
 
@@ -831,6 +972,29 @@ def rerank_scores(rr, query: str, docs: list[dict]) -> list[float]:
     return out
 
 
+UNION_SOURCES = ("f1-b16", "f1-so400m", "seg-pe", "vlemb", "caps-dense", "subs-bm25", "subs-dense")
+UNION_TOP = 15
+RERANK_SPECS = (  # name, base list ("union" = merged candidates), depth, frames per candidate
+    ("rerank-rrf-w2", "rrf-w2", 20, 4),
+    ("rerank8-rrf-w2", "rrf-w2", 20, 8),
+    ("rerank-union", "union", 200, 4),
+)
+RERANK_CACHE = DATA / "rerank-cache.json"
+
+
+def union_list(runs: dict, qid: str) -> list[dict]:
+    """Top UNION_TOP of each source, merged by RRF (equal weights) and temporal NMS."""
+    lists = {n: runs[n][qid][:UNION_TOP] for n in UNION_SOURCES if n in runs}
+    return probe.nms(fuse_rrf(lists, dict.fromkeys(lists, 1)), k=200)
+
+
+def top_items(cands: list[dict], n: int = 2) -> list[str]:
+    score = collections.Counter()
+    for r in cands:
+        score[r["item"]] += r["score"]
+    return [i for i, _ in score.most_common(n)]
+
+
 def cmd_rerank(args) -> int:
     runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
     qs = queries()
@@ -838,38 +1002,61 @@ def cmd_rerank(args) -> int:
     fr = {k: frames1(k) for k in its}
     ar = {k: aspect(it) for k, it in its.items()}
     cues = {k: probe.parse_srt(it["subs_path"]) for k, it in its.items()}
-    rr = load_reranker()
-    t0, stop, times = time.time(), "", []
+    cache = json.loads(RERANK_CACHE.read_text()) if RERANK_CACHE.exists() else {}
+    rr = None
+    t0, stop, times, new = time.time(), "", [], 0
 
-    def doc(r: dict) -> dict:
+    def doc(r: dict, k: int) -> dict:
         lo, hi = r["t"] - probe.JUDGE_LEAD_S, probe.clip_end(r)
-        n = len(fr[r["item"]])
-        secs = seg_frames((max(0.0, lo), hi), n, VL_FRAMES)
+        secs = seg_frames((max(0.0, lo), hi), len(fr[r["item"]]), k)
         subs = " ".join(x["text"] for x in cues[r["item"]] if x["end"] > lo and x["start"] < hi)
         return {"frames": [unsquash(fr[r["item"]][j], ar[r["item"]], VL_FRAME_PX) for j in secs],
                 "text": f"Subtitles: {subs}" if subs else "Subtitles: (none)"}
 
-    for base in [b for b in RERANK_BASES if b in runs]:
-        name = f"rerank-{base}"
+    runs["union"] = {q["id"]: union_list(runs, q["id"]) for q in qs}
+    item_hit = [0, 0]
+    for q in qs:
+        ti = top_items(runs["union"][q["id"]])
+        item_hit[0] += ti[0] == q["item"]
+        item_hit[1] += q["item"] in ti
+    print(f"stage 1 (union RRF) picks the target item: top-1 {item_hit[0]}/{len(qs)}, top-2 {item_hit[1]}/{len(qs)}")
+
+    for name, base, depth, k in RERANK_SPECS:
+        if base not in runs:
+            continue
         runs[name] = {}
         for q in qs:
             if stop := guard(args, t0):
                 break
             cands = runs[base][q["id"]]
-            top = cands[:RERANK_DEPTH]
-            t1 = time.time()
-            scores = rerank_scores(rr, q["text"], [doc(r) for r in top])
-            times.append((time.time() - t1) / max(1, len(top)))
-            order = sorted(zip(scores, range(len(top))), key=lambda x: -x[0])
-            runs[name][q["id"]] = [{**top[j], "score": round(float(s), 4)} for s, j in order] + cands[RERANK_DEPTH:]
+            top = cands[:depth]
+            keys = [f"{q['id']}|{r['item']}|{r['t']:.1f}|{probe.clip_end(r):.1f}|{k}" for r in top]
+            todo = [i for i, key in enumerate(keys) if key not in cache]
+            if todo:
+                if rr is None:
+                    rr = load_reranker()
+                t1 = time.time()
+                for i, s in zip(todo, rerank_scores(rr, q["text"], [doc(top[i], k) for i in todo])):
+                    cache[keys[i]] = s
+                times.append((time.time() - t1) / len(todo))
+                new += len(todo)
+                RERANK_CACHE.write_text(json.dumps(cache))
+            order = sorted(range(len(top)), key=lambda i: -cache[keys[i]])
+            runs[name][q["id"]] = [{**top[i], "score": round(cache[keys[i]], 4)} for i in order] + cands[depth:]
         if stop:
             del runs[name]
             break
         print(f"{name}: {len(qs)} queries", flush=True)
+    if "rerank-union" in runs:  # two-stage: keep the reranked moments of the 2 items stage 1 picked
+        runs["rerank-union-2item"] = {}
+        for q in qs:
+            ti = top_items(runs["union"][q["id"]])
+            rl = runs["rerank-union"][q["id"]]
+            runs["rerank-union-2item"][q["id"]] = [r for r in rl if r["item"] in ti] + [r for r in rl if r["item"] not in ti]
     (PRIVATE / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
     med = sorted(times)[len(times) // 2] if times else 0
-    print(f"{'STOPPED: ' + stop + '. ' if stop else ''}rerank done in {time.time() - t0:.0f}s; "
-          f"median {med * 1000:.0f} ms per candidate on GPU ({RERANK_DEPTH} candidates per query)")
+    print(f"{'STOPPED: ' + stop + '. ' if stop else ''}rerank done in {time.time() - t0:.0f}s; {new} new pairs; "
+          f"median {med * 1000:.0f} ms per candidate on GPU")
     return 0
 
 
@@ -1142,6 +1329,8 @@ def main() -> int:
         c.add_argument("--max-mem", type=int, default=7400)
         c.add_argument("--max-minutes", type=float, default=240)
     sub.add_parser("analyze")
+    sub.add_parser("audio")
+    sub.add_parser("soundq")
     s = sub.add_parser("search2")
     s.add_argument("--keep", type=int, default=100, help="results kept per variant (pool uses top 10)")
     s.add_argument("--frames-best", default="f1-b16", help="frame producer used inside fusions")
@@ -1151,6 +1340,10 @@ def main() -> int:
     rv = sub.add_parser("review")
     rv.add_argument("--length", type=float, default=10.0)
     rv.add_argument("--summary", action="store_true", help="print AI-vs-you agreement counts only")
+    kp = sub.add_parser("kpeval")
+    kp.add_argument("--category", help="comma list, e.g. action,composite")
+    kp.add_argument("--only", help="comma list of variant prefixes")
+    kp.add_argument("--write", action="store_true", help="append the table to kpeval.md")
     rk = sub.add_parser("rerank")
     rk.add_argument("--max-temp", type=int, default=85)
     rk.add_argument("--max-mem", type=int, default=7400)
@@ -1158,7 +1351,7 @@ def main() -> int:
     w = sub.add_parser("viewer")
     w.add_argument("--depth", type=int, default=10)
     args = ap.parse_args()
-    return {"viewer": cmd_viewer, "review": cmd_review, "rerank": cmd_rerank, "decode": cmd_decode, "shots": cmd_shots, "embed": cmd_embed, "caption": cmd_caption,
+    return {"viewer": cmd_viewer, "review": cmd_review, "kpeval": cmd_kpeval, "audio": cmd_audio, "soundq": cmd_soundq, "rerank": cmd_rerank, "decode": cmd_decode, "shots": cmd_shots, "embed": cmd_embed, "caption": cmd_caption,
             "vlembed": cmd_vlembed, "analyze": cmd_analyze, "search2": cmd_search2,
             "report2": cmd_report2}[args.cmd](args)
 
