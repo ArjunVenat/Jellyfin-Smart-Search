@@ -668,7 +668,7 @@ def cmd_search2(args) -> int:
         texts, meta = tu
         raw[f"{kind}-bm25"] = bm25_scan(qtexts, texts, meta)
         if kind != "cues":
-            cache = DATA / f"bge-{kind}.npy"
+            cache = DATA / f"bge-{kind}{probe.SFX}.npy"
             if cache.exists() and len(np.load(cache)) == len(texts):
                 E = np.load(cache).astype(np.float32)
             else:
@@ -678,7 +678,7 @@ def cmd_search2(args) -> int:
     if qa and "caps-bm25" in raw:
         texts, meta = text_units("caps")
         raw["caps-dense-cap"] = scan(bge.encode([probe.TEXT_QUERY_PREFIX + qa[q["id"]]["caption"] for q in qs],
-                                                normalize_embeddings=True), np.load(DATA / "bge-caps.npy").astype(np.float32), meta)
+                                                normalize_embeddings=True), np.load(DATA / f"bge-caps{probe.SFX}.npy").astype(np.float32), meta)
 
     # multi-frame embedding
     if all((DATA / f"vlemb-{it['id']}.npy").exists() for it in items()):
@@ -734,7 +734,7 @@ def cmd_search2(args) -> int:
             only = titled_item(q["text"])
             runs["routed+title"][q["id"]] = probe.nms([c for c in fused if only is None or c[1] == only],
                                                       k=args.keep)
-    (PRIVATE / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
+    (probe.out("runs.json")).write_text(json.dumps(runs), encoding="utf-8")
     print(f"runs.json: {len(runs)} variants x {len(qs)} queries: {', '.join(runs)}")
     return 0
 
@@ -742,7 +742,7 @@ def cmd_search2(args) -> int:
 # --------------------------------------------------------------------------- report (variants as rows)
 
 def cmd_report2(args) -> int:
-    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    runs = json.loads((probe.out("runs.json")).read_text(encoding="utf-8"))
     pool = load_pool_v()
     qs = queries()
     field = args.judge
@@ -781,7 +781,7 @@ def cmd_report2(args) -> int:
         b = sum(isinstance(r[q["id"]], int) for q in sets["B (held out)"])
         rows.append((b, f"| {v} | " + " | ".join(cells) + " |"))
     lines += [row for _, row in sorted(rows, key=lambda x: -x[0])]
-    (PRIVATE / ("report2.md" if field == "ai" else f"report2-{field}.md")).write_text("\n".join(lines) + "\n", encoding="utf-8")
+    probe.out("report2.md" if field == "ai" else f"report2-{field}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
     return 0
 
@@ -797,7 +797,7 @@ def load_user_verdicts() -> dict:
 
 def load_pool_v() -> dict:
     """pool.yaml with the user's verdicts (from user_verdicts.json) applied as each clip's 'verdict'."""
-    pool = probe.load_yaml(PRIVATE / "pool.yaml")
+    pool = probe.load_yaml(probe.out("pool.yaml"))
     for qid, rows in load_user_verdicts().items():
         for item, t, v in rows:
             c = probe.match(pool.get(qid, []), {"item": item, "t": t})
@@ -840,7 +840,7 @@ def kp_rank(results: list[dict], pos: list[dict], depth: int) -> int | None:
 
 def cmd_kpeval(args) -> int:
     """Score every variant by where it ranks the known-correct clips (top 10 and top 100); prints counts only."""
-    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    runs = json.loads((probe.out("runs.json")).read_text(encoding="utf-8"))
     pool = load_pool_v()
     pos = known_positives(pool)
     qs = [q for q in queries() if pos.get(q["id"])]
@@ -860,7 +860,7 @@ def cmd_kpeval(args) -> int:
     lines += [r for _, r in sorted(rows, key=lambda x: -x[0])]
     out = "\n".join(lines)
     if args.write:
-        with open(PRIVATE / "kpeval.md", "a", encoding="utf-8") as f:
+        with open(probe.out("kpeval.md"), "a", encoding="utf-8") as f:
             f.write(f"\n<!-- {time.strftime('%Y-%m-%d %H:%M')} -->\n{out}\n")
     print(out)
     return 0
@@ -881,7 +881,7 @@ def load_claude_verdicts() -> dict:
 def cmd_sheets(args) -> int:
     """Write contact sheets (6 frames, timestamps) for clips needing a verdict; print query + subtitle lines."""
     from PIL import ImageDraw
-    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    runs = json.loads((probe.out("runs.json")).read_text(encoding="utf-8"))
     pool = load_pool_v()
     qs = queries()
     qmap = {q["id"]: q for q in qs}
@@ -982,7 +982,7 @@ def review_list(runs: dict, pool: dict, qs: list[dict], depth: int = 10) -> list
 
 
 def cmd_review(args) -> int:
-    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    runs = json.loads((probe.out("runs.json")).read_text(encoding="utf-8"))
     pool = load_pool_v()
     qs = queries()
     qmap = {q["id"]: q for q in qs}
@@ -1100,7 +1100,7 @@ def top_items(cands: list[dict], n: int = 2) -> list[str]:
 
 
 def cmd_rerank(args) -> int:
-    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    runs = json.loads((probe.out("runs.json")).read_text(encoding="utf-8"))
     qs = queries()
     its = {it["id"]: it for it in items()}
     fr = {k: frames1(k) for k in its}
@@ -1125,8 +1125,9 @@ def cmd_rerank(args) -> int:
         item_hit[1] += q["item"] in ti
     print(f"stage 1 (union RRF) picks the target item: top-1 {item_hit[0]}/{len(qs)}, top-2 {item_hit[1]}/{len(qs)}")
 
+    want = set(args.specs.split(",")) if getattr(args, "specs", None) else None
     for name, base, depth, k in RERANK_SPECS:
-        if base not in runs:
+        if base not in runs or (want and name not in want):
             continue
         runs[name] = {}
         for q in qs:
@@ -1157,7 +1158,7 @@ def cmd_rerank(args) -> int:
             ti = top_items(runs["union"][q["id"]])
             rl = runs["rerank-union"][q["id"]]
             runs["rerank-union-2item"][q["id"]] = [r for r in rl if r["item"] in ti] + [r for r in rl if r["item"] not in ti]
-    (PRIVATE / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
+    (probe.out("runs.json")).write_text(json.dumps(runs), encoding="utf-8")
     med = sorted(times)[len(times) // 2] if times else 0
     print(f"{'STOPPED: ' + stop + '. ' if stop else ''}rerank done in {time.time() - t0:.0f}s; {new} new pairs; "
           f"median {med * 1000:.0f} ms per candidate on GPU")
@@ -1175,7 +1176,7 @@ def cmd_viewer(args) -> int:
 
     Everything is built from local caches; nothing is printed except counts."""
     import html as _html
-    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    runs = json.loads((probe.out("runs.json")).read_text(encoding="utf-8"))
     pool = load_pool_v()
     qs = queries()
     its = {it["id"]: it for it in items()}
@@ -1245,7 +1246,7 @@ def cmd_viewer(args) -> int:
         "depth": args.depth,
     }
     page = VIEWER_HTML.replace("/*DATA*/", json.dumps(data).replace("</", "<\\/"))
-    (PRIVATE / "viewer.html").write_text(page, encoding="utf-8")
+    (probe.out("viewer.html")).write_text(page, encoding="utf-8")
     n_clips = sum(len(v) for v in clips_out.values())
     print(f"viewer.html: {len(qs)} queries, {len(runs)} variants, {n_clips} clips; {made} new thumbnails")
     return 0
@@ -1456,6 +1457,7 @@ def main() -> int:
     cvp = sub.add_parser("cverdict")
     cvp.add_argument("--set", required=True)
     rk = sub.add_parser("rerank")
+    rk.add_argument("--specs", help="comma list of RERANK_SPECS names to run (default: all)")
     rk.add_argument("--max-temp", type=int, default=85)
     rk.add_argument("--max-mem", type=int, default=7400)
     rk.add_argument("--max-minutes", type=float, default=120)

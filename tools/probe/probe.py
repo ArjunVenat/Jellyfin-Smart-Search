@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import random
 import re
 import shutil
@@ -47,6 +48,14 @@ def main_repo() -> Path:
 REPO = main_repo()
 PRIVATE = REPO / "docs" / "private" / "probe"
 DATA = REPO / "data" / "probe"
+SET = os.environ.get("PROBE_SET", "")  # e.g. "distract": adds items-<SET>.yaml, writes <name>-<SET>.<ext>
+SFX = f"-{SET}" if SET else ""
+
+
+def out(name: str) -> Path:
+    """Output file for the current item set (the base set keeps the plain names)."""
+    stem, dot, ext = name.rpartition(".")
+    return PRIVATE / (f"{stem}{SFX}.{ext}" if dot else name + SFX)
 FRAME_EVERY_S = 2.0
 RAW_SIZE = 384  # frames cached square-resized (SigLIP squashes, it does not crop)
 TOP_K = 10
@@ -67,9 +76,12 @@ def load_yaml(p: Path):
 
 
 def items() -> list[dict]:
-    cfg = load_yaml(PRIVATE / "items.yaml")
-    root = Path(cfg["root"])
-    return [{**it, "path": root / it["file"], "subs_path": root / it["subs"]} for it in cfg["items"]]
+    res = []
+    for f in ["items.yaml"] + ([f"items-{SET}.yaml"] if SET else []):
+        cfg = load_yaml(PRIVATE / f)
+        root = Path(cfg["root"])
+        res += [{**it, "path": root / it["file"], "subs_path": root / it["subs"]} for it in cfg["items"]]
+    return res
 
 
 def queries() -> list[dict]:
@@ -301,7 +313,7 @@ def cmd_search(_args) -> int:
         runs["subs-bm25"][q["id"]] = nms(bm[qi])
         runs["subs-dense"][q["id"]] = nms(de[qi])
         runs["fused-rrf"][q["id"]] = rrf([deep_b16[qi], nms(bm[qi], k=200), nms(de[qi], k=200)])
-    (PRIVATE / "runs.json").write_text(json.dumps(runs, indent=1), encoding="utf-8")
+    (out("runs.json")).write_text(json.dumps(runs, indent=1), encoding="utf-8")
     print(f"runs.json: {len(runs)} variants x {len(qs)} queries")
     return 0
 
@@ -312,10 +324,10 @@ VERDICT_FIELDS = ("verdict", "ai", "ai_why")
 
 
 def cmd_pool(args) -> int:
-    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    runs = json.loads((out("runs.json")).read_text(encoding="utf-8"))
     old = {}
-    if (PRIVATE / "pool.yaml").exists():  # keep earlier verdicts if re-pooling
-        for qid, clips in (load_yaml(PRIVATE / "pool.yaml") or {}).items():
+    if (out("pool.yaml")).exists():  # keep earlier verdicts if re-pooling
+        for qid, clips in (load_yaml(out("pool.yaml")) or {}).items():
             for c in clips:
                 old[(qid, c["item"], c["t"])] = {k: c[k] for k in (*VERDICT_FIELDS, "end") if k in c}
     rng = random.Random(args.seed)
@@ -336,7 +348,7 @@ def cmd_pool(args) -> int:
             if prev and prev.get("end", c["t"] + JUDGE_AFTER_S) < c["end"]:  # span grew: judge again
                 c.update(dict.fromkeys(VERDICT_FIELDS))
         pool[q["id"]] = clips
-    (PRIVATE / "pool.yaml").write_text(yaml.safe_dump(pool, sort_keys=False), encoding="utf-8")
+    (out("pool.yaml")).write_text(yaml.safe_dump(pool, sort_keys=False), encoding="utf-8")
     print(f"pool.yaml: {sum(len(c) for c in pool.values())} clips over {len(pool)} queries")
     return 0
 
@@ -386,12 +398,12 @@ def ordered(runs: dict, pool: dict, depth: int) -> list[tuple[str, int, list, li
 
 
 def save_pool(pool: dict) -> None:
-    (PRIVATE / "pool.yaml").write_text(yaml.safe_dump(pool, sort_keys=False), encoding="utf-8")
+    (out("pool.yaml")).write_text(yaml.safe_dump(pool, sort_keys=False), encoding="utf-8")
 
 
 def cmd_judge(args) -> int:
-    pool = load_yaml(PRIVATE / "pool.yaml")
-    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    pool = load_yaml(out("pool.yaml"))
+    runs = json.loads((out("runs.json")).read_text(encoding="utf-8"))
     qs = {q["id"]: q for q in queries()}
     paths = {it["id"]: it["path"] for it in items()}
     mpv = find_mpv()
@@ -479,12 +491,12 @@ def cmd_aijudge(args) -> int:
     os.environ.setdefault("USE_HUB_KERNELS", "NO")  # hub kernels need Triton, absent on Windows
     import torch
     from transformers import AutoProcessor, BitsAndBytesConfig, Qwen3VLForConditionalGeneration
-    pool = load_yaml(PRIVATE / "pool.yaml")
+    pool = load_yaml(out("pool.yaml"))
     if args.reset:
         for c in (c for cl in pool.values() for c in cl):
             c["ai"] = c["ai_why"] = None
         save_pool(pool)
-    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    runs = json.loads((out("runs.json")).read_text(encoding="utf-8"))
     qs = {q["id"]: q for q in queries()}
     its = {it["id"]: it for it in items()}
     cues = {k: parse_srt(it["subs_path"]) for k, it in its.items()}
@@ -629,7 +641,7 @@ def cmd_latency(args) -> int:
     lines += [f"| {a} | {b} | {c} |" for a, b, c in rows]
     lines += ["", "A query costs one text encode per model used plus the scans; fused = B/16 encode + "
               "bge encode + three scans + fusion. Scans grow linearly with library size; encodes do not."]
-    (PRIVATE / "latency.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out("latency.md")).write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
     return 0
 
@@ -637,9 +649,9 @@ def cmd_latency(args) -> int:
 # --------------------------------------------------------------------------- report
 
 def cmd_report(args) -> int:
-    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    runs = json.loads((out("runs.json")).read_text(encoding="utf-8"))
     runs = {v: {q: r[:args.depth] for q, r in rs.items()} for v, rs in runs.items()}
-    pool = load_yaml(PRIVATE / "pool.yaml")
+    pool = load_yaml(out("pool.yaml"))
     qs = queries()
 
     def first_hit(v, qid, field):
@@ -707,7 +719,7 @@ def cmd_report(args) -> int:
     for v in runs:
         ok = sum(1 for q in qs if runs[v].get(q["id"]) and runs[v][q["id"]][0]["item"] == q.get("item"))
         lines.append(f"| {v} | {ok}/{len(qs)} |")
-    (PRIVATE / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (out("report.md")).write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
     return 0
 
