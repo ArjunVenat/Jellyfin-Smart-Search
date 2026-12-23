@@ -760,10 +760,10 @@ def cmd_report2(args) -> int:
     sets = {"A (tune)": [q for q in qs if q.get("set", "A") == "A"],
             "B (held out)": [q for q in qs if q.get("set") == "B"]}
     cats = sorted({q["category"] for q in qs})
-    head = ["variant"] + [f"{s} hits/{len(g)} (MRR)" for s, g in sets.items()] + \
+    head = ["variant"] + [f"{s} hits/{len(g)} (MRR)" for s, g in sets.items()] + ["top-1 (A+B)"] + \
            [f"{c} (A+B)" for c in cats] + ["unsettled"]
     lines = ["# Direction probe, phase 2 (private)", "",
-             f"Judge: {dict(verdict='user', combined='user where given, else local VLM').get(field, 'local VLM (Qwen3-VL-4B), a proxy')}; top {args.depth}. "
+             f"Judge: {dict(verdict='user', combined='user, else Claude, else local VLM', trusted='user, else Claude (no VLM)', claude='Claude').get(field, 'local VLM (Qwen3-VL-4B), a proxy')}; top {args.depth}. "
              "Tune on A, read B. Directional only.", "",
              "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     rows = []
@@ -773,6 +773,7 @@ def cmd_report2(args) -> int:
         for g in sets.values():
             hits = [r[q["id"]] for q in g if isinstance(r[q["id"]], int)]
             cells.append(f"{len(hits)} ({sum(1 / h for h in hits) / max(1, len(g)):.2f})")
+        cells.append(f"{sum(x == 1 for x in r.values())}/{len(qs)}")
         for c in cats:
             g = [q for q in qs if q["category"] == c]
             cells.append(f"{sum(isinstance(r[q['id']], int) for q in g)}/{len(g)}")
@@ -802,14 +803,24 @@ def load_pool_v() -> dict:
             c = probe.match(pool.get(qid, []), {"item": item, "t": t})
             if c:
                 c["verdict"] = v
+    for qid, rows in (load_claude_verdicts() if CLAUDE_VERDICTS.exists() else {}).items():
+        for item, t, v in rows:
+            c = probe.match(pool.get(qid, []), {"item": item, "t": t})
+            if c:
+                c["claude"] = v
     return pool
 
 
 def verdict_of(c: dict | None, judge: str):
     if not c:
         return None
+    if judge == "trusted":  # human or Claude; never the local AI judge
+        return c.get("verdict") if c.get("verdict") is not None else c.get("claude")
     if judge == "combined":
-        return c.get("verdict") if c.get("verdict") is not None else c.get("ai")
+        for k in ("verdict", "claude", "ai"):
+            if c.get(k) is not None:
+                return c[k]
+        return None
     return c.get(judge)
 
 
@@ -852,6 +863,99 @@ def cmd_kpeval(args) -> int:
         with open(PRIVATE / "kpeval.md", "a", encoding="utf-8") as f:
             f.write(f"\n<!-- {time.strftime('%Y-%m-%d %H:%M')} -->\n{out}\n")
     print(out)
+    return 0
+
+
+# --------------------------------------------------------------------------- Claude as judge (experiments only)
+# User decision 2026-12-22 (plan.md): Claude may view contact sheets + subtitle lines of clips that decide a
+# result. Product indexing/querying stays fully local.
+
+CLAUDE_VERDICTS = PRIVATE / "claude_verdicts.json"  # {qid: [[item, t, bool], ...]}
+SHEET_DIR = DATA / "claude-judge"
+
+
+def load_claude_verdicts() -> dict:
+    return json.loads(CLAUDE_VERDICTS.read_text(encoding="utf-8")) if CLAUDE_VERDICTS.exists() else {}
+
+
+def cmd_sheets(args) -> int:
+    """Write contact sheets (6 frames, timestamps) for clips needing a verdict; print query + subtitle lines."""
+    from PIL import ImageDraw
+    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    pool = load_pool_v()
+    qs = queries()
+    qmap = {q["id"]: q for q in qs}
+    its = {it["id"]: it for it in items()}
+    calib = args.source == "calib"
+    if calib:  # clips the user judged, to calibrate Claude against the user (user verdicts not shown)
+        todo = [(q, i) for q, cl in pool.items() for i, c in enumerate(cl)
+                if c.get("verdict") is not None and c.get("claude") is None]
+    elif args.source == "review":
+        todo = [(q, i) for q, i, _ in review_list(runs, pool, qs)]
+    else:  # first unsettled clip above the first known hit, per variant prefix (args.only) and query
+        todo = []
+        for v in [v for v in runs if not args.only or any(v.startswith(p) for p in args.only.split(","))]:
+            for q in qs:
+                for r in runs[v].get(q["id"], [])[:args.depth]:
+                    c = probe.match(pool.get(q["id"], []), r)
+                    if c is None:
+                        break
+                    val = verdict_of(c, "trusted")
+                    if val is True:
+                        break
+                    if val is None:
+                        todo.append((q["id"], pool[q["id"]].index(c)))
+    seen, uniq = set(), []
+    for q, i in todo:
+        c = pool[q][i]
+        if (q, i) not in seen and (calib or verdict_of(c, "trusted") is None):
+            seen.add((q, i))
+            uniq.append((q, i))
+    uniq = uniq[:args.limit]
+    SHEET_DIR.mkdir(exist_ok=True)
+    for f in SHEET_DIR.glob("*.jpg"):
+        f.unlink()
+    index = []
+    fr = {k: frames1(k) for k in its}
+    ar = {k: aspect(it) for k, it in its.items()}
+    cues = {k: probe.parse_srt(it["subs_path"]) for k, it in its.items()}
+    from PIL import Image
+    for n, (q, i) in enumerate(uniq, 1):
+        c = pool[q][i]
+        lo, hi = max(0.0, c["t"] - probe.JUDGE_LEAD_S), c.get("end", c["t"] + probe.JUDGE_AFTER_S)
+        secs = seg_frames((lo, hi), len(fr[c["item"]]), 6)
+        tiles = [unsquash(fr[c["item"]][j], ar[c["item"]], 320) for j in secs]
+        th = tiles[0].height
+        sheet = Image.new("RGB", (960, th * 2), "black")
+        for k, (im, s) in enumerate(zip(tiles, secs)):
+            d = ImageDraw.Draw(im)
+            d.rectangle([0, 0, 52, 14], fill="black")
+            d.text((3, 1), f"{s // 60}:{s % 60:02d}", fill="white")
+            sheet.paste(im, ((k % 3) * 320, (k // 3) * th))
+        path = SHEET_DIR / f"{n:03d}.jpg"
+        sheet.save(path, quality=80)
+        subs = [x["text"] for x in cues[c["item"]] if x["end"] > lo and x["start"] < hi]
+        index.append({"n": n, "qid": q, "item": c["item"], "t": c["t"]})
+        print(f"#{n} {q} [{qmap[q]['category']}] target={qmap[q]['item']} clip={c['item']}@{int(lo)}-{int(hi)}s "
+              f"| Q: {qmap[q]['text']} | SUBS: {' / '.join(subs) or '(none)'}")
+    (SHEET_DIR / "index.json").write_text(json.dumps(index), encoding="utf-8")
+    print(f"{len(index)} sheets in {SHEET_DIR}")
+    return 0
+
+
+def cmd_cverdict(args) -> int:
+    """Record Claude's verdicts for the current sheets: --set '1:y,2:n,...'."""
+    index = {e["n"]: e for e in json.loads((SHEET_DIR / "index.json").read_text(encoding="utf-8"))}
+    cv = load_claude_verdicts()
+    n_set = 0
+    for part in args.set.split(","):
+        n, v = part.strip().split(":")
+        e = index[int(n)]
+        rows = [r for r in cv.get(e["qid"], []) if not (r[0] == e["item"] and abs(r[1] - e["t"]) < 0.5)]
+        cv[e["qid"]] = rows + [[e["item"], e["t"], v.strip().lower().startswith("y")]]
+        n_set += 1
+    CLAUDE_VERDICTS.write_text(json.dumps(cv, indent=1), encoding="utf-8")
+    print(f"recorded {n_set}; total Claude verdicts {sum(len(v) for v in cv.values())}")
     return 0
 
 
@@ -1335,7 +1439,7 @@ def main() -> int:
     s.add_argument("--keep", type=int, default=100, help="results kept per variant (pool uses top 10)")
     s.add_argument("--frames-best", default="f1-b16", help="frame producer used inside fusions")
     r = sub.add_parser("report2")
-    r.add_argument("--judge", choices=["ai", "verdict", "combined"], default="ai")
+    r.add_argument("--judge", choices=["ai", "verdict", "claude", "trusted", "combined"], default="ai")
     r.add_argument("--depth", type=int, default=10)
     rv = sub.add_parser("review")
     rv.add_argument("--length", type=float, default=10.0)
@@ -1344,6 +1448,13 @@ def main() -> int:
     kp.add_argument("--category", help="comma list, e.g. action,composite")
     kp.add_argument("--only", help="comma list of variant prefixes")
     kp.add_argument("--write", action="store_true", help="append the table to kpeval.md")
+    sh = sub.add_parser("sheets")
+    sh.add_argument("--source", choices=["review", "first", "calib"], default="review")
+    sh.add_argument("--only", help="variant prefixes (source=first)")
+    sh.add_argument("--depth", type=int, default=10)
+    sh.add_argument("--limit", type=int, default=12)
+    cvp = sub.add_parser("cverdict")
+    cvp.add_argument("--set", required=True)
     rk = sub.add_parser("rerank")
     rk.add_argument("--max-temp", type=int, default=85)
     rk.add_argument("--max-mem", type=int, default=7400)
@@ -1351,7 +1462,7 @@ def main() -> int:
     w = sub.add_parser("viewer")
     w.add_argument("--depth", type=int, default=10)
     args = ap.parse_args()
-    return {"viewer": cmd_viewer, "review": cmd_review, "kpeval": cmd_kpeval, "audio": cmd_audio, "soundq": cmd_soundq, "rerank": cmd_rerank, "decode": cmd_decode, "shots": cmd_shots, "embed": cmd_embed, "caption": cmd_caption,
+    return {"viewer": cmd_viewer, "review": cmd_review, "kpeval": cmd_kpeval, "sheets": cmd_sheets, "cverdict": cmd_cverdict, "audio": cmd_audio, "soundq": cmd_soundq, "rerank": cmd_rerank, "decode": cmd_decode, "shots": cmd_shots, "embed": cmd_embed, "caption": cmd_caption,
             "vlembed": cmd_vlembed, "analyze": cmd_analyze, "search2": cmd_search2,
             "report2": cmd_report2}[args.cmd](args)
 
