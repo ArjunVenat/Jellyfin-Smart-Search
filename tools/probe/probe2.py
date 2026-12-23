@@ -12,6 +12,8 @@ pool / aijudge / report from probe.py work unchanged.
   python probe2.py analyze           # local LLM: query type, caption rewrite, visual parts
   python probe2.py search2           # all producers + fusions -> runs.json (top 100 kept)
   python probe2.py report2           # variants as rows, set A (tune) vs set B (held out)
+  python probe2.py rerank            # Qwen3-VL-Reranker over the top 20 of a few lists (run after search2)
+  python probe2.py review            # YOU, in your own terminal: y/n on disputed clips in mpv (user_verdicts.json)
   python probe2.py viewer            # docs/private/probe/viewer.html: browse every result, thumbnails, verdicts
 
 Media, frames, captions and subtitle text stay on this machine.
@@ -405,6 +407,29 @@ def scan(qv: np.ndarray, E: np.ndarray, meta: list[tuple], k: int = 400) -> list
     return out
 
 
+WINDOWS = (3, 5)  # seconds of consecutive 1-fps frames averaged per position
+
+
+def scan_win(qv: np.ndarray, E: np.ndarray, meta: list[tuple], w: int, k: int = 400) -> list[tuple]:
+    """Like scan, but each frame's score is the mean over a w-second window centred on it (per item)."""
+    sims = qv @ E.T
+    items_col = [m[0] for m in meta]
+    bounds = [0] + [j for j in range(1, len(meta)) if items_col[j] != items_col[j - 1]] + [len(meta)]
+    kern = np.ones(w, dtype=np.float32) / w
+    sm = np.empty_like(sims)
+    for a, b in zip(bounds, bounds[1:]):
+        for qi in range(len(qv)):
+            row = np.pad(sims[qi, a:b], (w // 2, w // 2), mode="edge")
+            sm[qi, a:b] = np.convolve(row, kern, mode="valid")
+    out = []
+    for qi in range(len(qv)):
+        s = sm[qi]
+        top = np.argpartition(-s, min(k, len(s) - 1))[:k]
+        top = top[np.argsort(-s[top])]
+        out.append(([(float(s[j]), *meta[j]) for j in top], float(s.mean()), float(s.std() + 1e-6)))
+    return out
+
+
 def frame_units(prefix: str, model: str) -> tuple[np.ndarray, list[tuple]] | None:
     """prefix 'frames' = 2 s sampling, 'frames1' = 1 fps."""
     every = probe.FRAME_EVERY_S if prefix == "frames" else 1.0
@@ -529,6 +554,9 @@ def cmd_search2(args) -> int:
                 raw[f"{'f2' if p == 'frames' else 'f1'}-{model}"] = scan(qv, *u)
         if seg:
             raw[f"seg-{model}"] = scan(qv, *seg)
+        if units["frames1"]:
+            for w in WINDOWS:
+                raw[f"f1-{model}-win{w}"] = scan_win(qv, *units["frames1"], w)
         if qa and units["frames1"]:
             E, meta = units["frames1"]
             raw[f"f1-{model}-cap"] = scan(enc.texts([qa[q["id"]]["caption"] for q in qs]), E, meta)
@@ -614,14 +642,14 @@ def cmd_search2(args) -> int:
 
 def cmd_report2(args) -> int:
     runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
-    pool = probe.load_yaml(PRIVATE / "pool.yaml")
+    pool = load_pool_v()
     qs = queries()
     field = args.judge
 
     def first_hit(v, qid):
         for rank, r in enumerate(runs[v].get(qid, [])[:args.depth], 1):
             c = probe.match(pool.get(qid, []), r)
-            val = c.get(field) if c else None
+            val = verdict_of(c, field)
             if val is True:
                 return rank
             if val is None:
@@ -634,7 +662,7 @@ def cmd_report2(args) -> int:
     head = ["variant"] + [f"{s} hits/{len(g)} (MRR)" for s, g in sets.items()] + \
            [f"{c} (A+B)" for c in cats] + ["unsettled"]
     lines = ["# Direction probe, phase 2 (private)", "",
-             f"Judge: {'user' if field == 'verdict' else 'local VLM (Qwen3-VL-4B), a proxy'}; top {args.depth}. "
+             f"Judge: {dict(verdict='user', combined='user where given, else local VLM').get(field, 'local VLM (Qwen3-VL-4B), a proxy')}; top {args.depth}. "
              "Tune on A, read B. Directional only.", "",
              "| " + " | ".join(head) + " |", "|" + "---|" * len(head)]
     rows = []
@@ -651,8 +679,197 @@ def cmd_report2(args) -> int:
         b = sum(isinstance(r[q["id"]], int) for q in sets["B (held out)"])
         rows.append((b, f"| {v} | " + " | ".join(cells) + " |"))
     lines += [row for _, row in sorted(rows, key=lambda x: -x[0])]
-    (PRIVATE / "report2.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (PRIVATE / ("report2.md" if field == "ai" else f"report2-{field}.md")).write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines))
+    return 0
+
+
+# --------------------------------------------------------------------------- user verdicts (separate file)
+
+USER_VERDICTS = PRIVATE / "user_verdicts.json"  # {qid: [[item, t, bool], ...]}; never touched by background jobs
+
+
+def load_user_verdicts() -> dict:
+    return json.loads(USER_VERDICTS.read_text(encoding="utf-8")) if USER_VERDICTS.exists() else {}
+
+
+def load_pool_v() -> dict:
+    """pool.yaml with the user's verdicts (from user_verdicts.json) applied as each clip's 'verdict'."""
+    pool = probe.load_yaml(PRIVATE / "pool.yaml")
+    for qid, rows in load_user_verdicts().items():
+        for item, t, v in rows:
+            c = probe.match(pool.get(qid, []), {"item": item, "t": t})
+            if c:
+                c["verdict"] = v
+    return pool
+
+
+def verdict_of(c: dict | None, judge: str):
+    if not c:
+        return None
+    if judge == "combined":
+        return c.get("verdict") if c.get("verdict") is not None else c.get("ai")
+    return c.get(judge)
+
+
+# --------------------------------------------------------------------------- review (user, in mpv)
+
+def review_list(runs: dict, pool: dict, qs: list[dict], depth: int = 10) -> list[tuple[str, int, str]]:
+    """Disputed clips first: for queries with no AI hit, the 2 clips most variants put in their top 3.
+    Then one AI 'yes' per query that has hits (the most agreed one), to check for false positives."""
+    disputed, yes_checks = [], []
+    for q in qs:
+        clips = pool.get(q["id"], [])
+        votes = collections.Counter()
+        for v in runs:
+            for rank, r in enumerate(runs[v].get(q["id"], [])[:depth], 1):
+                c = probe.match(clips, r)
+                if c:
+                    votes[clips.index(c)] += 4 - rank if rank <= 3 else 0.1
+        yes = [i for i, _ in votes.most_common() if clips[i].get("ai") is True]
+        if yes:
+            yes_checks.append((q["id"], yes[0], "AI said yes"))
+        else:
+            disputed += [(q["id"], i, "no AI hit; most agreed") for i, _ in votes.most_common(2)]
+    return disputed + yes_checks
+
+
+def cmd_review(args) -> int:
+    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    pool = load_pool_v()
+    qs = queries()
+    qmap = {q["id"]: q for q in qs}
+    paths = {it["id"]: it["path"] for it in items()}
+    uv = load_user_verdicts()
+    todo = [x for x in review_list(runs, pool, qs) if pool[x[0]][x[1]].get("verdict") is None]
+    if args.summary:
+        return review_summary(pool)
+    mpv = probe.find_mpv()
+    print(f"{len(todo)} clips to review. y = the clip shows/says what the query asks, n = not, "
+          "r = replay, l = replay 30 s, s = skip, q = save and quit. Resumable.\n")
+    for k, (qid, i, why) in enumerate(todo, 1):
+        c = pool[qid][i]
+        length = args.length
+        print(f"[{k}/{len(todo)}] {qid} ({why}): {qmap[qid]['text']}")
+        while True:
+            start = max(0.0, c["t"] - probe.JUDGE_LEAD_S)
+            end = max(start + length, c.get("end", 0))
+            subprocess.call([mpv, f"--start={start}", f"--end={end}", "--force-window", "--really-quiet",
+                             f"--title={qid}: {qmap[qid]['text']}", f"--osd-playing-msg={qmap[qid]['text']}",
+                             "--osd-duration=4000", str(paths[c["item"]])])
+            ans = input("  y/n/r/l/s/q? ").strip().lower()[:1]
+            if ans == "l":
+                length = 30
+                continue
+            if ans in ("r", ""):
+                continue
+            break
+        if ans == "q":
+            break
+        if ans in ("y", "n"):
+            c["verdict"] = ans == "y"
+            uv.setdefault(qid, []).append([c["item"], c["t"], c["verdict"]])
+            USER_VERDICTS.write_text(json.dumps(uv, indent=1), encoding="utf-8")
+    return review_summary(load_pool_v())
+
+
+def review_summary(pool: dict) -> int:
+    both = [c for cl in pool.values() for c in cl if c.get("verdict") is not None and c.get("ai") is not None]
+    m = collections.Counter((c["ai"], c["verdict"]) for c in both)
+    print(f"your verdicts: {sum(c.get('verdict') is not None for cl in pool.values() for c in cl)}; "
+          f"vs AI on {len(both)} clips: both yes {m[(True, True)]}, both no {m[(False, False)]}, "
+          f"AI no / you yes {m[(False, True)]}, AI yes / you no {m[(True, False)]}")
+    return 0
+
+
+# --------------------------------------------------------------------------- rerank (Qwen3-VL-Reranker)
+
+RERANK_MODEL = "Qwen/Qwen3-VL-Reranker-2B"
+RERANK_BASES = ("rrf-w2", "f1-b16", "routed")
+RERANK_DEPTH = 20
+RERANK_INSTRUCTION = ("Given a description of a moment in a film or TV episode, decide whether this clip "
+                      "(its frames and subtitles) shows or says that moment.")
+
+
+def load_reranker():
+    import os
+    os.environ.setdefault("USE_HUB_KERNELS", "NO")
+    import torch
+    from huggingface_hub import hf_hub_download
+    sys.path.insert(0, str(Path(hf_hub_download(RERANK_MODEL, "scripts/qwen3_vl_reranker.py")).parent))
+    from qwen3_vl_reranker import Qwen3VLReranker, sample_frames
+    # the published script calls self._sample_frames, which it never defines; the module function does the job
+    Qwen3VLReranker._sample_frames = staticmethod(sample_frames)
+    px = VL_FRAME_PX * VL_FRAME_PX
+    return Qwen3VLReranker(RERANK_MODEL, dtype=torch.bfloat16, use_kernels=False, num_frames=VL_FRAMES,
+                           max_frames=VL_FRAMES, max_pixels=px, total_pixels=VL_FRAMES * px)
+
+
+RERANK_SYSTEM = ('Judge whether the Document meets the requirements based on the Query and the Instruct provided. '
+                 'Note that the answer can only be "yes" or "no".')
+
+
+def rerank_scores(rr, query: str, docs: list[dict]) -> list[float]:
+    """Score (query, document) pairs with the reranker's own prompt and yes-no head. Frames go in as images:
+    the script's video path breaks in this transformers version (rope index error)."""
+    import torch
+    out = []
+    for d in docs:
+        msgs = [{"role": "system", "content": [{"type": "text", "text": RERANK_SYSTEM}]},
+                {"role": "user", "content": [
+                    {"type": "text", "text": "<Instruct>: " + RERANK_INSTRUCTION},
+                    {"type": "text", "text": "<Query>:"}, {"type": "text", "text": query},
+                    {"type": "text", "text": "\n<Document>:"},
+                    *({"type": "image", "image": im} for im in d["frames"]),
+                    {"type": "text", "text": d["text"]}]}]
+        inputs = rr.processor.apply_chat_template(msgs, tokenize=True, add_generation_prompt=True,
+                                                  return_dict=True, return_tensors="pt").to(rr.model.device)
+        with torch.no_grad():
+            h = rr.model(**inputs).last_hidden_state[:, -1]
+            out.append(float(torch.sigmoid(rr.score_linear(h)).squeeze()))
+        del inputs, h
+    return out
+
+
+def cmd_rerank(args) -> int:
+    runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
+    qs = queries()
+    its = {it["id"]: it for it in items()}
+    fr = {k: frames1(k) for k in its}
+    ar = {k: aspect(it) for k, it in its.items()}
+    cues = {k: probe.parse_srt(it["subs_path"]) for k, it in its.items()}
+    rr = load_reranker()
+    t0, stop, times = time.time(), "", []
+
+    def doc(r: dict) -> dict:
+        lo, hi = r["t"] - probe.JUDGE_LEAD_S, probe.clip_end(r)
+        n = len(fr[r["item"]])
+        secs = seg_frames((max(0.0, lo), hi), n, VL_FRAMES)
+        subs = " ".join(x["text"] for x in cues[r["item"]] if x["end"] > lo and x["start"] < hi)
+        return {"frames": [unsquash(fr[r["item"]][j], ar[r["item"]], VL_FRAME_PX) for j in secs],
+                "text": f"Subtitles: {subs}" if subs else "Subtitles: (none)"}
+
+    for base in [b for b in RERANK_BASES if b in runs]:
+        name = f"rerank-{base}"
+        runs[name] = {}
+        for q in qs:
+            if stop := guard(args, t0):
+                break
+            cands = runs[base][q["id"]]
+            top = cands[:RERANK_DEPTH]
+            t1 = time.time()
+            scores = rerank_scores(rr, q["text"], [doc(r) for r in top])
+            times.append((time.time() - t1) / max(1, len(top)))
+            order = sorted(zip(scores, range(len(top))), key=lambda x: -x[0])
+            runs[name][q["id"]] = [{**top[j], "score": round(float(s), 4)} for s, j in order] + cands[RERANK_DEPTH:]
+        if stop:
+            del runs[name]
+            break
+        print(f"{name}: {len(qs)} queries", flush=True)
+    (PRIVATE / "runs.json").write_text(json.dumps(runs), encoding="utf-8")
+    med = sorted(times)[len(times) // 2] if times else 0
+    print(f"{'STOPPED: ' + stop + '. ' if stop else ''}rerank done in {time.time() - t0:.0f}s; "
+          f"median {med * 1000:.0f} ms per candidate on GPU ({RERANK_DEPTH} candidates per query)")
     return 0
 
 
@@ -668,7 +885,7 @@ def cmd_viewer(args) -> int:
     Everything is built from local caches; nothing is printed except counts."""
     import html as _html
     runs = json.loads((PRIVATE / "runs.json").read_text(encoding="utf-8"))
-    pool = probe.load_yaml(PRIVATE / "pool.yaml")
+    pool = load_pool_v()
     qs = queries()
     its = {it["id"]: it for it in items()}
     qa_path = PRIVATE / "qanalysis.json"
@@ -784,7 +1001,7 @@ const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;
 const hms = t => { t = Math.max(0, Math.round(t)); const h = Math.floor(t/3600), m = Math.floor(t%3600/60), s = t%60;
   return (h ? h + ":" + String(m).padStart(2,"0") : m) + ":" + String(s).padStart(2,"0"); };
 let judge = "ai";
-const verdict = c => c ? (judge === "ai" ? c.ai : c.user) : undefined;
+const verdict = c => c ? (judge === "ai" ? c.ai : judge === "user" ? c.user : (c.user ?? c.ai)) : undefined;
 function state(qid, idx, firstHitRank, rank) {
   if (idx < 0) return "skip";
   const v = verdict(D.clips[qid][idx]);
@@ -826,7 +1043,8 @@ function renderSide(active) {
 function judgeToggle() {
   return `<div class="small" style="margin:6px 0 10px">Judge:
     <label><input type="radio" name="j" ${judge === "ai" ? "checked" : ""} onchange="setJudge('ai')"> local AI</label>
-    <label><input type="radio" name="j" ${judge === "user" ? "checked" : ""} onchange="setJudge('user')"> yours (mpv)</label></div>`;
+    <label><input type="radio" name="j" ${judge === "user" ? "checked" : ""} onchange="setJudge('user')"> yours (mpv)</label>
+    <label><input type="radio" name="j" ${judge === "combined" ? "checked" : ""} onchange="setJudge('combined')"> yours where given, else AI</label></div>`;
 }
 let current = null;
 function setJudge(j) { judge = j; current ? showQuery(current) : showOverview(); }
@@ -928,12 +1146,19 @@ def main() -> int:
     s.add_argument("--keep", type=int, default=100, help="results kept per variant (pool uses top 10)")
     s.add_argument("--frames-best", default="f1-b16", help="frame producer used inside fusions")
     r = sub.add_parser("report2")
-    r.add_argument("--judge", choices=["ai", "verdict"], default="ai")
+    r.add_argument("--judge", choices=["ai", "verdict", "combined"], default="ai")
     r.add_argument("--depth", type=int, default=10)
+    rv = sub.add_parser("review")
+    rv.add_argument("--length", type=float, default=10.0)
+    rv.add_argument("--summary", action="store_true", help="print AI-vs-you agreement counts only")
+    rk = sub.add_parser("rerank")
+    rk.add_argument("--max-temp", type=int, default=85)
+    rk.add_argument("--max-mem", type=int, default=7400)
+    rk.add_argument("--max-minutes", type=float, default=120)
     w = sub.add_parser("viewer")
     w.add_argument("--depth", type=int, default=10)
     args = ap.parse_args()
-    return {"viewer": cmd_viewer, "decode": cmd_decode, "shots": cmd_shots, "embed": cmd_embed, "caption": cmd_caption,
+    return {"viewer": cmd_viewer, "review": cmd_review, "rerank": cmd_rerank, "decode": cmd_decode, "shots": cmd_shots, "embed": cmd_embed, "caption": cmd_caption,
             "vlembed": cmd_vlembed, "analyze": cmd_analyze, "search2": cmd_search2,
             "report2": cmd_report2}[args.cmd](args)
 
