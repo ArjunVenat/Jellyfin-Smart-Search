@@ -52,9 +52,11 @@ Full definitions, and the reasons for them: [ADR-004](arch/ADR-004-evaluation-pl
 
 | Metric | Measured on | Target | Baseline |
 |---|---|---|---|
-| Recall@10 (decides) | Single-answer queries, first 10 Moments in UI order | Beats best baseline (paired bootstrap, 95%) on dev; same direction on test. Numeric target set after baselines run | TBD |
-| Precision@10 (distinct hits) | Many-answer queries, judged pool | Must not drop > 10 points vs. the default option | TBD |
-| MRR@10, right Media item, same Scene, start offset | Single-answer queries | Reported, not deciding | TBD |
+| MRR@10 (decides every comparison and v1 success) | Single-answer queries, first 10 Moments in UI order | Beats best baseline (paired bootstrap, 95%) on dev; same direction on test. Numeric target set after baselines run | TBD |
+| Recall@10 | Single-answer queries, first 10 Moments in UI order | Must not drop > 10 points vs. the default option; v1: no lower than the best baseline | TBD |
+| Precision@10 (distinct hits) | Many-answer queries, judged pool, first 10 Moments before grouping | Must not drop > 10 points vs. the default option | TBD |
+| Variety: different Media items with a correct Moment in the first 10 | Many-answer queries that span titles, before grouping | Mean must not drop by > 20% vs. the default option | TBD |
+| Top-1, right Media item, start offset | Single-answer queries | Reported, not deciding | TBD |
 | Per-category Recall@10 / P@10 | Each query category | Reported, directional; action/motion has no pass mark | TBD |
 | Paraphrase score drop | One paraphrase per query | Reported, robustness only | TBD |
 
@@ -66,8 +68,9 @@ Decided in [ADR-004](arch/ADR-004-evaluation-plan.md). In short:
 - **Queries:** 100 (70 single-answer, 30 many-answer), written and labelled by the user before seeing any output; five categories (object, action/motion, setting, dialogue, composite), English only.
 - **Eval corpus:** about 20 media items with English text subtitles, chosen to include animation, dark, letterboxed, and motion-heavy content. Titles private.
 - **Split:** 70 dev / 30 test by query, frozen before any system runs; test runs once.
-- **Baselines:** subtitle BM25, subtitle dense, frames every 2 s + SigLIP 2 B/16.
-- **Comparing options:** simpler default wins unless a paired bootstrap on dev Recall@10 shows a gain; gaps under about 15–20 points can't be detected.
+- **Baselines:** subtitle BM25, subtitle dense, frames at 1 per second + SigLIP 2 B/16.
+- **Candidates:** the best baseline, query routing (dialogue to subtitles, the rest to frames), late fusion + a reranker.
+- **Comparing options:** the simpler option wins unless a paired bootstrap on dev shows a gain in MRR@10, with limits on how far Recall@10, Precision@10 and variety may drop. The reranker must also beat routing. MRR@10 gaps under about 0.10–0.15 can't be detected.
 - **Judge:** a local VLM may extend many-answer pools only, if it agrees with the user at κ ≥ 0.8.
 
 ## D6. Data Sources and Scope
@@ -131,9 +134,9 @@ Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-lat
 | # | Decision | Options | Decided by (metric + rule) | Depends on | Decide by | Status | ADR |
 |---|---|---|---|---|---|---|---|
 | 1 | Integration approach | Plugin only; plugin + forked web client; sidecar + modified client; server fork | Meets D3 in the web client without writing watch state, access control inside Jellyfin, title search intact; lowest upgrade cost wins | Jellyfin integration research | | Accepted: plugin + forked web client | [ADR-003](arch/ADR-003-jellyfin-integration.md) |
-| 2 | Overall retrieval approach | | | | | Open | [ADR-001](arch/ADR-001-multimodal-rag-pipeline.md) |
-| 3 | Separate the throughput path (offline indexing) from the latency path (per-query serving) | Query service on cluster CPU; on the GPU laptop; cluster with laptop fallback; sidecar in the Jellyfin pod | Query service p95 ≤ 500 ms on a worker node under transcoding load, v1 eval index; int8 only if recall holds | Embedding model choice | | Provisional: cluster CPU Deployment, laptop indexes | [ADR-002](arch/ADR-002-throughput-vs-latency.md) |
-| 4 | Evaluation plan and success metrics | Span IoU; point ± N s; point in Labelled span; LLM judge only | Method decision; self-checked by the labelling trial | | | Accepted: point in Labelled span, Recall@10 / P@10 | [ADR-004](arch/ADR-004-evaluation-plan.md) |
+| 2 | Overall retrieval approach (includes the Segment and the embedding model) | Best baseline; query routing; late fusion + reranker. Default: SigLIP 2 B/16 at 1 frame per second | ADR-004's comparison rule on dev MRR@10; the reranker must also beat routing | Query set; acceptable search wait | | Open | [ADR-001](arch/ADR-001-multimodal-rag-pipeline.md) |
+| 3 | Separate the throughput path (offline indexing) from the latency path (per-query serving) | Query service on cluster CPU; on the GPU laptop; cluster with laptop fallback; sidecar in the Jellyfin pod | Query service p95 ≤ 500 ms on a worker node under transcoding load, v1 eval index; int8 only if recall holds | Overall retrieval approach | | Provisional: cluster CPU Deployment, laptop indexes | [ADR-002](arch/ADR-002-throughput-vs-latency.md) |
+| 4 | Evaluation plan and success metrics | Span IoU; point ± N s; point in Labelled span; LLM judge only | Method decision; self-checked by the labelling trial | | | Accepted: point in Labelled span; MRR@10 decides; Recall@10, P@10 and variety are guardrails | [ADR-004](arch/ADR-004-evaluation-plan.md) |
 
 ## D16. Risks and Milestones
 
@@ -159,3 +162,5 @@ Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-lat
 | 2026-11-23 | v0 | Restructured into D1–D16; brainstorm moved to notes.md; hardware constraints added; ADR-001 and ADR-002 opened. |
 | 2026-12-14 | v0 | ADR-002 Provisional: query service on the cluster CPU, indexing on the laptop, model pinned by a manifest; mini PC and cluster facts in D2. |
 | 2026-12-14 | v0 | ADR-004 Accepted: evaluation plan; D4 and D5 filled in. |
+| 2026-12-23 | v0 | ADR-004 amended: MRR@10 decides ranking changes and v1 success; variety measured on many-answer queries. |
+| 2026-12-24 | v0 | ADR-004 amended again: MRR@10 decides every comparison, Precision@10 scored before grouping, variety only on queries that span titles, query routing added as a candidate; Segment and embedding model folded into the retrieval decision (D15 row 2). |

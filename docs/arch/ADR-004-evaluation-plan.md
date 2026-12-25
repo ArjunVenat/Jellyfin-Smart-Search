@@ -4,6 +4,7 @@
 - **Tracking issue:** [Evaluation plan and success metrics](https://github.com/ArjunVenat/Jellyfin-Smart-Search/issues/6)
 - **Date opened:** 2026-11-23
 - **Date decided:** 2026-12-14
+- **Amended:** 2026-12-23 and 2026-12-24, before any system ran on the eval set: MRR@10 decides every comparison and v1 success, Precision@10 is scored before grouping, variety is measured, and query routing is a candidate ([Which metric decides ranking changes](https://github.com/ArjunVenat/Jellyfin-Smart-Search/issues/17))
 - **D15 row:** 4
 
 ## Context
@@ -47,20 +48,22 @@ Option C, with the following plan.
 - **Labelled span:** the stretch where landing would satisfy the searcher. For visual queries, from when what is described first becomes visible to when it stops. For dialogue queries, the whole exchange containing the line, from its first turn to its last, so a slightly misremembered quote still lands at the start of the conversation. Gaps under 5 s are joined. (Dialogue rule added 2026-12-14 during the labelling trial, before any system ran.)
 - **Diagnostics, reported but not deciding:** right Media item; ~~same **Scene**~~ (dropped in the labelling trial, 2026-12-14: Scene bounds were skipped in practice and not worth the labelling time); the start offset from the span.
 - **Many-answer queries:** each result is judged yes/no against a written rubric. Two results inside the same span count once.
-- Long Segments must return their best-matching frame as the timestamp, not the Segment's start. (Input to the Search unit ticket.)
+- Long Segments must return their best-matching frame as the timestamp, not the Segment's start. (Input to the Retrieval approach ticket.)
 
 ### Metrics
 
-- **The ranked list** is the first 10 Moments **in the order the UI shows them** (grouped by Media item, per ADR-003). The ungrouped top 10 is reported as a diagnostic: the gap shows whether grouping hides correct hits.
-- **Single-answer: Recall@10 decides.** Also reported: MRR@10, right-Media-item rate, start offset.
+- **The ranked list** for single-answer queries is the first 10 Moments **in the order the UI shows them** (grouped by Media item, per ADR-003). For many-answer queries it is the first 10 **before grouping**: the UI shows about 3 Moments per Media item, so a query answered by a single title could never score above about 3 of 10. The other order is reported as a diagnostic for both: the gap shows whether grouping hides correct hits.
+- **Single-answer: MRR@10 decides every comparison**, always between full pipelines (query in, ranked list out). Recall@10 is a guardrail (see **Comparing two options**). Also reported: top-1 accuracy, right-Media-item rate, start offset.
+  - Why not Recall@10 (amended 2026-12-24): it cannot see order inside the top 10. In a [direction probe](https://github.com/ArjunVenat/Jellyfin-Smart-Search/issues/10#issuecomment-8019291565) outside the eval corpus, plain fusion found more in the top 10 than frames alone (37 against 30 of 40) but put far fewer right results first (7 against 21). Recall@10 alone would have adopted it. The 2026-12-23 split, with Recall@10 deciding what gets found and MRR@10 deciding order, had this flaw and is withdrawn.
 - **Many-answer: Precision@10** (distinct hits). Recall cannot be measured here: the full set of right answers is unknown.
+- **Many-answer variety:** the number of different Media items with at least one correct Moment in the first 10 (before grouping). Someone browsing ("red car") wants to see matches they had not thought of, and Precision@10 scores several Moments from one film as highly as the same number from different films. It is measured only on **queries that span titles**: those whose judged pool, across all options, holds correct Moments in at least 2 Media items. It uses the same judgments, so it needs no extra labelling.
 - **Per category:** every option is reported per query category as well as overall. Overall decides; per-category numbers (about 10–15 queries each) are directional.
 - **Robustness:** each query gets one LLM-drafted paraphrase (from the query text only, checked by the user). The score drop on paraphrases is reported; paraphrases decide nothing and are not among the 100.
 
 ### Queries and labels
 
 - **100 queries:** 70 single-answer, 30 many-answer. A 10-query trial is timed first; if labelling is too slow, cut to 60.
-- **Categories:** visual object, action/motion (about 25%), setting, dialogue, composite. Dark, letterboxed, and animated are tags, not categories. No mood queries. English only.
+- **Categories:** visual object, action/motion (about 25%), setting, dialogue, composite. Dark, letterboxed, animated, **titled** (the query names the media item, e.g. a famous line followed by the film's title) and **described** (the query states what is meant or implied rather than what is literally seen or said, e.g. a gun that is never shown) are tags, not categories; the last two were added 2026-12-20, before any system ran. No mood queries. English only.
 - **Written by the user, before seeing any system output,** and never edited afterwards. Half written from memory, half after viewing (tagged). Character names only if they are said in the subtitles.
 - **Agent hints** (added 2026-12-20, before any system ran, to speed up writing): the agent may suggest scenes to query (item, category, rough location; for dialogue, the scene but not the line), drawn from its own knowledge of the titles, never from media or system output. The user checks each hint against the video and always writes the query wording. Hinted queries are tagged `hint: true` and reported separately as a diagnostic; at most about half of the set comes from hints, so it still reflects how the user searches. Hints lean towards memorable scenes, which may be easier for models trained on web text.
 - **Single-answer labels** are made with the queries. **Many-answer labels** come from pooling: the top 10 of every option, shuffled and with the source hidden, judged once; results from later options that were never judged are judged and the scores recomputed. Queries are frozen before pooling; only those judgments come after.
@@ -84,24 +87,36 @@ About 20 media items: roughly 8 movies and 12 episodes from 3–4 series. All ha
 
 ### Baselines
 
-Every option is compared against: subtitle BM25; subtitle dense embedding; frames every 2 s embedded with SigLIP 2 B/16. Late fusion is a candidate, not a baseline.
+Every option is compared against: subtitle BM25; subtitle dense embedding; frames at 1 per second embedded with SigLIP 2 B/16 (amended 2026-12-24 from one every 2 s, so the baseline and the candidates share one frame index). The **best baseline** is the one with the highest dev single-answer MRR@10.
+
+### Candidates
+
+One comparison, in [Retrieval approach (ADR-001)](https://github.com/ArjunVenat/Jellyfin-Smart-Search/issues/10), from simplest to most complex (added 2026-12-24):
+
+1. The best baseline.
+2. **Query routing:** dialogue queries go to subtitle search, everything else to frame search.
+3. **Late fusion + a reranker.**
+
+The frame model (SigLIP 2 B/16) and the rate (1 frame per second) are fixed defaults, not compared separately: the probe saw no reliable gap between the alternatives, and this eval could not detect a small one.
 
 ### Comparing two options
 
 - **The simpler or cheaper option is the default.** Another replaces it only if:
-  1. a paired bootstrap (10,000 resamples, 95%) of the difference in dev single-answer Recall@10 gives an interval entirely above zero, **and**
-  2. many-answer P@10 and dialogue Recall@10 do not drop by more than 10 points (point estimates; those subsets are too small for a bootstrap verdict).
-- With about 49 dev single-answer queries, only gaps of roughly **15–20 points** are detectable. Smaller real gains read as ties.
+  1. a paired bootstrap (10,000 resamples, 95%) of the difference in dev single-answer MRR@10 gives an interval entirely above zero, **and**
+  2. single-answer Recall@10, many-answer P@10 and dialogue Recall@10 each do not drop by more than 10 points (point estimates; the last two subsets are too small for a bootstrap verdict), **and**
+  3. mean variety, on many-answer queries that span titles, does not drop by more than 20% (point estimate; few dev queries qualify, so this catches a large drop, not a subtle one).
+- **The reranker must beat query routing by this rule**, not only the baselines, to justify a GPU at query time.
+- **What the eval can detect:** with about 49 dev single-answer queries, only MRR@10 gaps of roughly **0.10–0.15** (Recall@10: 15–20 points) are detectable. Smaller real gains read as ties, and ties go to the simpler option. If the probe's gaps carried over, routing would beat frames alone about 95% of the time, but the reranker's lead over routing would be confirmed only about 30–55% of the time.
 
 ### Success for v1
 
-The final pipeline beats the best baseline on dev under the rule above, and on the test set (run once) the difference points the same way. The test set confirms the direction, not significance. A numeric target (e.g. "Recall@10 ≥ X") is set after the baselines run and before any candidate runs, and is recorded here. Action/motion is reported with no pass mark.
+The final pipeline beats the best baseline on dev single-answer **MRR@10** (paired bootstrap interval entirely above zero), its Recall@10 is no lower than that baseline's, and on the test set (run once) the MRR@10 difference points the same way. MRR@10 rewards both finding the Moment and putting it near the top. The test set confirms the direction, not significance. A numeric target (e.g. "MRR@10 ≥ X") is set after the baselines run and before any candidate runs, and is recorded here. Action/motion is reported with no pass mark.
 
 ## Consequences
 
-- Search unit, Embedding model choice, and Retrieval approach (ADR-001) can't be decided until the query set is labelled, not just this plan.
-- v1 runs one retrieval pipeline for every query. Per-category results are how a specialist path (query routing, region-level detection) would later justify itself.
-- The plan can't tell apart options within about 15 points of each other; the simpler-default rule decides those.
+- Retrieval approach (ADR-001), which now includes the Search unit and Embedding model choice questions, can't be decided until the query set is labelled, not just this plan.
+- v1 is one pipeline behind one search box. Query routing may be a step inside it (amended 2026-12-24; it was ruled out unless a category clearly failed). Other specialist paths, such as region-level detection, still have to be justified by the per-category results.
+- The plan can't tell apart options closer than the gaps above; the simpler-default rule decides those. A tie between routing and the reranker means routing, and no GPU at query time.
 - Labelling time is the main cost and is measured in the trial before committing to 100 queries.
 
 ## Known Limitations / What Would Change This
