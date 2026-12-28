@@ -6,6 +6,7 @@
 - **Date decided:** 2026-12-14
 - **Amended:** 2026-12-23 and 2026-12-24, before any system ran on the eval set: MRR@10 decides every comparison and v1 success, Precision@10 is scored before grouping, variety is measured, and query routing is a candidate ([Which metric decides ranking changes](https://github.com/ArjunVenat/Jellyfin-Smart-Search/issues/17))
 - **D15 row:** 4
+- **Scope change:** 2026-12-28, v1 is quote search over subtitles, so v1 uses only the small check described in **What v1 uses**. The rest of this plan applies when frame search is added after v1.
 
 ## Context
 
@@ -29,6 +30,15 @@ Forces:
 | D. No ground truth; an LLM judges results | Scales | A cloud judge would have to see frames (privacy); a local one is unvalidated and may share the retriever's blind spots | Medium |
 
 For the judge, D was narrowed to a gated, local role (see Decision, **Judging**) rather than rejected outright.
+
+## What v1 uses
+
+Added 2026-12-28. The user does not have time to write 100 queries and wants a working system first, so v1 searches **quotes in subtitles only**, and the full comparison below waits.
+
+- **Check:** the dialogue queries already written and labelled. Hits are counted as defined below; every miss is looked at by hand.
+- **No pass mark and no bootstrap:** a handful of queries can catch a broken search, not rank close options. This replaces **Success for v1** below.
+- **What was given up:** v1's search method rests on the [direction probe](https://github.com/ArjunVenat/Jellyfin-Smart-Search/issues/10#issuecomment-8019291565) and the user's own impression, not on this eval.
+- **Queries written so far** are kept, unfrozen. If frame search is later compared by this plan, results the user has seen by then must not shape new queries.
 
 ## Decision Rule
 
@@ -98,6 +108,8 @@ One comparison, in [Retrieval approach (ADR-001)](https://github.com/ArjunVenat/
 3. **Late fusion + a reranker.**
 
 The frame model (SigLIP 2 B/16) and the rate (1 frame per second) are fixed defaults, not compared separately: the probe saw no reliable gap between the alternatives, and this eval could not detect a small one.
+
+**Reopened by later evidence (2026-12-28, not decided):** 1 frame per 2 seconds scored the same with half the vectors, and a larger model did better on 4 titles ([evidence](../research/frame-sampling-evidence.md)). The prototype index uses 1 per 2 seconds plus one frame per otherwise skipped picture. Settle both defaults before this eval runs.
 
 ### Comparing two options
 

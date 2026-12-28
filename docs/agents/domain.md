@@ -20,8 +20,11 @@ Single-context repo (this repo):
 ├── docs/arch/
 │   ├── ADR-000-template.md
 │   ├── ADR-001-multimodal-rag-pipeline.md
-│   └── ADR-002-throughput-vs-latency.md
-└── src/
+│   ├── ADR-002-throughput-vs-latency.md
+│   ├── ADR-003-jellyfin-integration.md
+│   └── ADR-004-evaluation-plan.md
+├── docs/research/      ← evidence behind the ADRs
+└── tools/eval/         ← eval query-set tooling (prototypes live on prototype/<name> branches)
 ```
 
 ## Use the glossary's vocabulary

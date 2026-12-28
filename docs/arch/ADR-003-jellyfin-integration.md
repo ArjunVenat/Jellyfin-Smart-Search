@@ -5,6 +5,7 @@
 - **Date opened:** 2026-11-23
 - **Date decided:** 2026-12-10
 - **D15 row:** 1
+- **Amended:** 2026-12-28, after a working prototype: how access is checked, and what was verified
 
 ## Context
 
@@ -34,7 +35,9 @@ Pick the simplest option that meets D3 in the web client (timestamped results, p
 
 ## Experiment and Evidence
 
-No experiment: the deciding facts come from the Jellyfin 12.4 server and web source, cited in the research findings. A was eliminated because a search result cannot carry a timestamp; C and D pass but cost more than B; B′ is unevaluated.
+**Prototype (2026-12-28), on a throwaway Jellyfin 12.4:** typing a line showed a card with its progress bar at that Moment, and clicking it started playback at the same second. The web patch adds about 170 lines in three files. Access held for a user with no libraries, one library of either kind, and blocked unrated items. Showing results did not change watch state; playing did (see Known Limitations).
+
+Before the prototype there was no experiment: the deciding facts come from the Jellyfin 12.4 server and web source, cited in the research findings. A was eliminated because a search result cannot carry a timestamp; C and D pass but cost more than B; B′ is unevaluated.
 
 ## Decision
 
@@ -43,7 +46,7 @@ No experiment: the deciding facts come from the Jellyfin 12.4 server and web sou
 **Plugin.** Adds `GET /Plugins/SmartSearch/Moments?q=`.
 - The caller's identity comes from their normal Jellyfin token (`[Authorize]`, `Jellyfin-UserId` claim). No API keys.
 - The plugin is a thin layer: it calls the query service (placement is ADR-002's) over the homelab network, authenticated by a shared secret, over-fetching about 3× the results it needs. The query service knows nothing about Jellyfin users and searches the whole index.
-- It drops every Media item the user cannot access, by running a library query as that user (`ILibraryManager` with `InternalItemsQuery(user)`), then groups and cuts the list.
+- It drops every Media item the user cannot access, by asking Jellyfin for each item as that user (`ILibraryManager.GetItemById<BaseItem>(id, user)`), then groups and cuts the list. (Corrected 2026-12-28: the first version said to run a library query with `InternalItemsQuery(user)`. In 12.4 that skips the library check when the query names `ItemIds`, and the prototype showed a user lines from libraries hidden from them.)
 - Response: Media items ranked by their best Moment, each with up to about 3 Moments (start ticks, score). How an item's rank is derived from its Moments, and whether near-duplicate Moments merge, belongs to ADR-001.
 - If the query service does not answer within about 2 s, the endpoint returns an explicit "unavailable" status. The exact timeout goes into the D14 latency budget.
 
@@ -68,6 +71,7 @@ No experiment: the deciding facts come from the Jellyfin 12.4 server and web sou
 
 ## Known Limitations / What Would Change This
 
-- **Resume side effect:** if the user plays a Moment near the end of a film and stops past 90%, Jellyfin marks the film played and resets its resume point. Revisit with a non-reporting playback path if this bites in real use.
-- **Not verified yet:** that the fork patch stays small (search page, a Moment card builder modelled on the chapter card builder, an API call) and that Jellyfin serves it cleanly from a custom web directory. If the patch grows large or rebases become painful, re-evaluate a JS-injection plugin (B′).
+- **Resume side effect, worse than first thought (seen 2026-12-28):** playing a Moment for 12 seconds near the start of a film erased a saved resume position of 30 minutes, and playing one in the last 10% marked the film as watched. Whether to protect the real position is open.
+- **Resume side effect, as first described:** if the user plays a Moment near the end of a film and stops past 90%, Jellyfin marks the film played and resets its resume point. Revisit with a non-reporting playback path if this bites in real use.
+- **Verified by the prototype:** the fork patch is small, and Jellyfin serves it cleanly from a replaced web directory. **Not verified:** the cost of rebasing it on a new Jellyfin version. If the patch grows large or rebases become painful, re-evaluate a JS-injection plugin (B′).
 - **No reach beyond the web client.** Registering a search provider for unmodified clients would be a separate, post-v1 decision.

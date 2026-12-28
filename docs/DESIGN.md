@@ -28,13 +28,20 @@ Jellyfin is a free and open source media server for sharing digital media files.
 - **GPU:** one laptop with an NVIDIA RTX 4060 Laptop GPU (8 GB VRAM). This is the only GPU, and the main candidate for embedding work, to avoid cloud costs.
   - 8 GB VRAM limits which model sizes and batch sizes fit.
   - A laptop can sleep, overheat and slow down, or leave the house.
-- **Mini PCs:** two, CPU-only (Ryzen 7 6800H, 8 cores / 16 threads, 16 GB DDR5, Radeon 680M iGPU). They are the worker nodes of a Kubernetes cluster (one separate control plane) that runs Jellyfin, with iGPU passthrough for transcoding. Candidates for decoding video, and the home of the query service ([ADR-002](arch/ADR-002-throughput-vs-latency.md)).
+- **Mini PCs:** two, CPU-only (Ryzen 7 6800H, 8 cores / 16 threads, 16 GB DDR5, Radeon 680M iGPU). They are the worker nodes of a Kubernetes cluster (one separate control plane) that runs Jellyfin, with iGPU passthrough for transcoding. The workers are virtual machines with less than the full machine: 6 CPUs, about 8 GB and no AVX (checked 2026-12-28), which slows CPU models and decoding. Candidates for decoding video, and the home of the query service ([ADR-002](arch/ADR-002-throughput-vs-latency.md)).
 - **GPU laptop:** outside the cluster.
 - **Storage:** media on TrueNAS, reached over NFS (see D6).
 
 <!-- TODO: time budget, privacy (what may and may not leave the homelab), legal or ethical limits (e.g. no face recognition), own library only. -->
 
 ## D3. Goals and Non-Goals
+
+**Order of work (decided 2026-12-28).** v1 is **quote search**: type a line, get the Moment it is said. Each later kind of search adds its own index over the same (media item, timestamp) results, so the subtitle index is not redone:
+
+1. One hard-coded Moment shown in Jellyfin.
+2. Quote search on a few titles.
+3. Subtitle index for the whole library.
+4. After v1: frame search for described scenes and objects (one pass over every video), then a reranker or an object detector only if results need it.
 
 ### Goals
 
@@ -61,6 +68,8 @@ Full definitions, and the reasons for them: [ADR-004](arch/ADR-004-evaluation-pl
 | Paraphrase score drop | One paraphrase per query | Reported, robustness only | TBD |
 
 ## D5. Evaluation Plan
+
+**v1 uses only a small check on the dialogue queries already written** ([ADR-004](arch/ADR-004-evaluation-plan.md), What v1 uses). The rest of this section, and the targets in D4, apply when frame search is added.
 
 Decided in [ADR-004](arch/ADR-004-evaluation-plan.md). In short:
 
@@ -134,7 +143,7 @@ Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-lat
 | # | Decision | Options | Decided by (metric + rule) | Depends on | Decide by | Status | ADR |
 |---|---|---|---|---|---|---|---|
 | 1 | Integration approach | Plugin only; plugin + forked web client; sidecar + modified client; server fork | Meets D3 in the web client without writing watch state, access control inside Jellyfin, title search intact; lowest upgrade cost wins | Jellyfin integration research | | Accepted: plugin + forked web client | [ADR-003](arch/ADR-003-jellyfin-integration.md) |
-| 2 | Overall retrieval approach (includes the Segment and the embedding model) | Best baseline; query routing; late fusion + reranker. Default: SigLIP 2 B/16 at 1 frame per second | ADR-004's comparison rule on dev MRR@10; the reranker must also beat routing | Query set; acceptable search wait | | Open | [ADR-001](arch/ADR-001-multimodal-rag-pipeline.md) |
+| 2 | Overall retrieval approach (includes the Segment and the embedding model) | v1: word search (BM25) over subtitles. After v1: best baseline; query routing; late fusion + reranker, with SigLIP 2 B/16 at 1 frame per second as default | v1: scope decision. After v1: ADR-004's comparison rule | | | v1 direction set, ADR to write; frame search open | [ADR-001](arch/ADR-001-multimodal-rag-pipeline.md) |
 | 3 | Separate the throughput path (offline indexing) from the latency path (per-query serving) | Query service on cluster CPU; on the GPU laptop; cluster with laptop fallback; sidecar in the Jellyfin pod | Query service p95 ≤ 500 ms on a worker node under transcoding load, v1 eval index; int8 only if recall holds | Overall retrieval approach | | Provisional: cluster CPU Deployment, laptop indexes | [ADR-002](arch/ADR-002-throughput-vs-latency.md) |
 | 4 | Evaluation plan and success metrics | Span IoU; point ± N s; point in Labelled span; LLM judge only | Method decision; self-checked by the labelling trial | | | Accepted: point in Labelled span; MRR@10 decides; Recall@10, P@10 and variety are guardrails | [ADR-004](arch/ADR-004-evaluation-plan.md) |
 
@@ -164,3 +173,5 @@ Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-lat
 | 2026-12-14 | v0 | ADR-004 Accepted: evaluation plan; D4 and D5 filled in. |
 | 2026-12-23 | v0 | ADR-004 amended: MRR@10 decides ranking changes and v1 success; variety measured on many-answer queries. |
 | 2026-12-24 | v0 | ADR-004 amended again: MRR@10 decides every comparison, Precision@10 scored before grouping, variety only on queries that span titles, query routing added as a candidate; Segment and embedding model folded into the retrieval decision (D15 row 2). |
+| 2026-12-28 | v0 | v1 narrowed to quote search over subtitles; frame search, reranking and the full eval move after v1 (D3, D5, D15 row 2, ADR-004). |
+| 2026-12-28 | v0 | Evidence added: [frame sampling and model size](research/frame-sampling-evidence.md), [indexing speed limits](research/indexing-speed-limits.md), [scene search prototype](research/scene-search-prototype.md) with query routing. The prototype indexes 1 frame per 2 s plus one per otherwise skipped picture; ADR-004's baseline still says 1 per second and has to be reconciled before the eval. |
