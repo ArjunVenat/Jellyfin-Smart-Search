@@ -69,7 +69,7 @@ Full definitions, and the reasons for them: [ADR-004](arch/ADR-004-evaluation-pl
 
 ## D5. Evaluation Plan
 
-**v1 uses only a small check on the dialogue queries already written** ([ADR-004](arch/ADR-004-evaluation-plan.md), What v1 uses). The rest of this section, and the targets in D4, apply when frame search is added.
+**v1 uses the quote suite, with fixed pass marks** ([ADR-004](arch/ADR-004-evaluation-plan.md), What v1 uses). The rest of this section, and the targets in D4, apply when frame search is added.
 
 Decided in [ADR-004](arch/ADR-004-evaluation-plan.md). In short:
 
@@ -92,10 +92,12 @@ The repo is public, so only coarse figures are recorded here. Exact counts live 
 
 - **Scale:** about 4,000 hours of video, mostly TV episodes, with movies making up roughly a third of the hours.
 - **Subtitle coverage:** every movie and about 96% of episodes have English text subtitles. The rest (a few percent of episodes, concentrated in a handful of series) have only image-based subtitles, only other-language subtitles, or none.
-- **Subtitle formats:** text subtitles are mostly SRT, with a substantial share of ASS. Most are embedded; a meaningful share are external sidecar files. Image-based subtitles (PGS/VobSub) are all embedded.
+- **Subtitle formats:** text subtitles are mostly SRT, with a substantial share of ASS. Almost every item with English text has it in an external sidecar file (corrected 2026-12-28; this line used to say most were embedded). Image-based subtitles (PGS/VobSub) are all embedded.
+- **Labels are not proof** (checked 2026-12-28 across the library): about 1-2% of items labelled English have subtitles in another language, so the coverage above is an upper bound, and the indexer has to check the language itself.
 
 **Consequences:**
 - v1 needs no subtitle OCR or ASR. The eval corpus can be drawn entirely from media items that have English text subtitles.
+- Almost every item with English text subtitles has a sidecar file (re-checked 2026-12-28), so indexing quotes reads small text files. Only a few dozen items need the video itself read.
 - Subtitle parsing has to handle both SRT and ASS (ASS carries styling and positioning markup to strip), and both embedded streams and external sidecar files.
 - Full-library indexing is on the order of 4,000 hours of video. That is the scale the throughput side of [ADR-002](arch/ADR-002-throughput-vs-latency.md) has to plan for post-v1.
 
@@ -146,6 +148,7 @@ Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-lat
 | 2 | Overall retrieval approach (includes the Segment and the embedding model) | v1: word search (BM25) over subtitles. After v1: best baseline; query routing; late fusion + reranker, with SigLIP 2 B/16 at 1 frame per second as default | v1: scope decision. After v1: ADR-004's comparison rule | | | v1 direction set, ADR to write; frame search open | [ADR-001](arch/ADR-001-multimodal-rag-pipeline.md) |
 | 3 | Separate the throughput path (offline indexing) from the latency path (per-query serving) | Query service on cluster CPU; on the GPU laptop; cluster with laptop fallback; sidecar in the Jellyfin pod | Query service p95 ≤ 500 ms on a worker node under transcoding load, v1 eval index; int8 only if recall holds | Overall retrieval approach | | Provisional: cluster CPU Deployment, laptop indexes | [ADR-002](arch/ADR-002-throughput-vs-latency.md) |
 | 4 | Evaluation plan and success metrics | Span IoU; point ± N s; point in Labelled span; LLM judge only | Method decision; self-checked by the labelling trial | | | Accepted: point in Labelled span; MRR@10 decides; Recall@10, P@10 and variety are guardrails | [ADR-004](arch/ADR-004-evaluation-plan.md) |
+| 5 | Which frames scene search indexes (after v1) | One per 2 s; with extra frames for skipped shots; scene cuts; keyframes; keyframes with gaps filled | No worse than one per 2 s (95% range above -0.02 MRR@10 and -2 points in the top 10), and faster in the same software | Embedding model | | Provisional: keyframes, gaps over 2 s filled | [ADR-005](arch/ADR-005-frame-sampling.md) |
 
 ## D16. Risks and Milestones
 
@@ -175,3 +178,4 @@ Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-lat
 | 2026-12-24 | v0 | ADR-004 amended again: MRR@10 decides every comparison, Precision@10 scored before grouping, variety only on queries that span titles, query routing added as a candidate; Segment and embedding model folded into the retrieval decision (D15 row 2). |
 | 2026-12-28 | v0 | v1 narrowed to quote search over subtitles; frame search, reranking and the full eval move after v1 (D3, D5, D15 row 2, ADR-004). |
 | 2026-12-28 | v0 | Evidence added: [frame sampling and model size](research/frame-sampling-evidence.md), [indexing speed limits](research/indexing-speed-limits.md), [scene search prototype](research/scene-search-prototype.md) with query routing. The prototype indexes 1 frame per 2 s plus one per otherwise skipped picture; ADR-004's baseline still says 1 per second and has to be reconciled before the eval. |
+| 2026-12-28 | v0 | v1 gets its own quote eval suite with fixed pass marks (D5, ADR-004). Subtitle facts corrected in D6: almost all are sidecar files, and about 1-2% of files labelled English are not. [Indexing speed](research/indexing-speed-limits.md) rewritten: keyframes only runs about 10 times faster but fails the quality test. ADR-005 opened, Provisional: keyframes with gaps over 2 s filled. |

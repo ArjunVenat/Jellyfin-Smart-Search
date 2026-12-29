@@ -6,7 +6,7 @@
 - **Date decided:** 2026-12-14
 - **Amended:** 2026-12-23 and 2026-12-24, before any system ran on the eval set: MRR@10 decides every comparison and v1 success, Precision@10 is scored before grouping, variety is measured, and query routing is a candidate ([Which metric decides ranking changes](https://github.com/ArjunVenat/Jellyfin-Smart-Search/issues/17))
 - **D15 row:** 4
-- **Scope change:** 2026-12-28, v1 is quote search over subtitles, so v1 uses only the small check described in **What v1 uses**. The rest of this plan applies when frame search is added after v1.
+- **Scope change:** 2026-12-28, v1 is quote search over subtitles, so v1 uses the quote suite described in **What v1 uses**, which also replaces **Success for v1**. The rest of this plan applies when frame search is added after v1.
 
 ## Context
 
@@ -33,12 +33,34 @@ For the judge, D was narrowed to a gated, local role (see Decision, **Judging**)
 
 ## What v1 uses
 
-Added 2026-12-28. The user does not have time to write 100 queries and wants a working system first, so v1 searches **quotes in subtitles only**, and the full comparison below waits.
+Added 2026-12-28 and replaced the same day, before the suite below ran. v1 searches **quotes in subtitles only**, so the full comparison below waits for frame search. The first version of this section relied on seven dialogue queries with no pass mark, which could not show whether quote search is good enough.
 
-- **Check:** the dialogue queries already written and labelled. Hits are counted as defined below; every miss is looked at by hand.
-- **No pass mark and no bootstrap:** a handful of queries can catch a broken search, not rank close options. This replaces **Success for v1** below.
-- **What was given up:** v1's search method rests on the [direction probe](https://github.com/ArjunVenat/Jellyfin-Smart-Search/issues/10#issuecomment-8019291565) and the user's own impression, not on this eval.
-- **Queries written so far** are kept, unfrozen. If frame search is later compared by this plan, results the user has seen by then must not shape new queries.
+**The quote suite:**
+
+1. **Generated quotes, about 2,000:** lines sampled from films and episodes, SRT and ASS, typed exactly or with generated errors (a typo, wrong words, a missing word, half a line, expanded contractions, very short lines).
+2. **Real misquotes:** 30 typed by the user from memory without looking them up, about half from episodes, plus well-known misquotes. They test whether generated errors resemble real ones. A misquote counts as right only in the intended title; where that title is not in the library, the right outcome is no confident answer. Well-known misquotes are reported separately and do not count towards the 30.
+3. **Absent quotes:** lines nobody says in the indexed library. Reported: how often search answers anyway, and how confidently.
+4. **Rival methods:** plain BM25 and exact phrase search, on the same queries. The search method must beat plain BM25 on MRR@10 (paired bootstrap, 95% interval above zero), or the simpler one is used.
+5. **Whole-system checks:** library access, watch progress, playback start, and speed on a worker node.
+
+**What counts as right:** a returned Moment within 10 s of a place where the intended words are said, in any Media item, because search cannot know which one was meant. How often the exact sampled Moment came first is reported too. Code decides this; there is no AI judge.
+
+**Split:** by series or film, into a tuning set and a locked test set. The search may be changed only on the tuning set. The test queries are frozen, their SHA-256 hash is committed, and the test runs once. The media items reserved for the frame-search eval are never sampled.
+
+**v1 passes only if all of these hold on the locked test set:**
+
+| Check | Pass mark |
+|---|---|
+| Exact lines | 98% right first |
+| One typo, one wrong word, one missing word (each) | 95% in the top 3 |
+| The user's 30 misquotes | 24 in the top 3 |
+| Library access and watch progress | No failures |
+| Speed on a worker node, whole-library index, while transcoding | p95 at most 500 ms |
+
+A failed mark means the search is fixed, not the mark lowered. A repaired search needs a fresh locked set.
+
+- **Limits:** the films were already used in earlier prototype tests, though only totals were looked at. Thirty misquotes can expose a large failure, not separate close options. One library and one person's memory.
+- **Queries written earlier** for the full plan are kept, unfrozen. If frame search is later compared by this plan, results the user has seen by then must not shape new queries.
 
 ## Decision Rule
 
@@ -109,7 +131,7 @@ One comparison, in [Retrieval approach (ADR-001)](https://github.com/ArjunVenat/
 
 The frame model (SigLIP 2 B/16) and the rate (1 frame per second) are fixed defaults, not compared separately: the probe saw no reliable gap between the alternatives, and this eval could not detect a small one.
 
-**Reopened by later evidence (2026-12-28, not decided):** 1 frame per 2 seconds scored the same with half the vectors, and a larger model did better on 4 titles ([evidence](../research/frame-sampling-evidence.md)). The prototype index uses 1 per 2 seconds plus one frame per otherwise skipped picture. Settle both defaults before this eval runs.
+**Reopened by later evidence (2026-12-28, not decided):** 1 frame per 2 seconds scored the same with half the vectors, and a larger model did better on 4 titles ([evidence](../research/frame-sampling-evidence.md)). The prototype index uses 1 per 2 seconds plus one frame per otherwise skipped picture. The rate is now chosen provisionally in [ADR-005](ADR-005-frame-sampling.md). Settle both defaults before this eval runs.
 
 ### Comparing two options
 

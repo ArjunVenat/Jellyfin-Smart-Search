@@ -1,67 +1,74 @@
-# How fast can indexing go on this hardware?
+# How fast can picture indexing go on this hardware?
 
-Measured 2026-12-28 on the indexing laptop (RTX 4060 Laptop, i7-13700H with Iris Xe graphics, Wi-Fi to the NAS).
+Measured 2026-12-28 on the indexing laptop (RTX 4060 Laptop, i7-13700H, Wi-Fi to the NAS). Media is on one spinning disk in the NAS.
 
-**Question.** Can indexing be made 100 times faster than the first overnight run?
+**Question.** Can indexing be made 100 times faster than the first overnight run? That run did 43x realtime (43 hours of video per
+hour), so the target is about 4,300x.
 
-**Answer.** No, not on this hardware with this model and sampling. The run did 43x realtime, so 100 times faster is about
-4,300x. The model alone, given free video, stops at about 830x. 100x *realtime* is within reach only by not reading
-whole files.
+**Answer so far.** About 10 times: **450x realtime, sustained over 66 minutes and 237 films**, by reading only keyframes. The disk is now
+the limit. **But keyframes alone find fewer scenes** (below), so this is not a free gain. 100 times looks out of reach from this disk, but not every option has been tried.
 
-## Each stage on its own
-| Stage | Fastest measured | Against the 43x run |
+> **This page replaces an earlier version that said 100 times was impossible.** That version assumed every frame had to be read and decoded, and
+> took the speed of PyTorch as the limit of the GPU. Both assumptions were wrong.
+
+## What changed
+A video file stores a complete picture (keyframe) every few seconds, and an index of where they are. The first run read and decoded whole files. The new
+one reads that index, fetches each keyframe with a single read, decodes it by itself and embeds it with TensorRT.
+
+## Each stage
+
+| Stage | First run's method | Best measured |
 |---|---|---|
-| NVIDIA decoder, every frame, local 1080p files | 47-49x, the same with 1, 3 or 5 files at once | 1.1 times |
-| Reading whole files from the NAS | 37-38 MB/s from its memory = about 95x; 21-26 MB/s for fresh data = about 55-65x | 2.2 / 1.3-1.5 times |
-| Intel graphics decoder, every frame | 82x | 1.9 times |
-| CPU decoder, every frame | 95x | 2.2 times |
-| All three decoders added together (not run together) | 224x at most | 5.2 times |
-| Keyframes only, read from the NAS | 146x with 4 files at once (59x with 12) | 3.4 times |
-| Model in PyTorch, 1 frame per 2 s | 412 images/s = about 825x | 19 times |
-| Keyframes only, local files | 1,026x (CPU), 1,350x (NVIDIA) | 24-31 times |
+| Decoding, local 1080p clips | 47-52x (NVIDIA, every frame) | 2,547x NVIDIA, 2,306x CPU, 3,612x together (keyframes) |
+| SigLIP 2 B/16, 256 px | 412-455 images/s (PyTorch) | 647 images/s (TensorRT, half precision, same vectors) |
+| SigLIP 2 B/32 | not tried | 2,770 images/s (TensorRT) |
+| Reading from the NAS | 137-155x (whole files) | 582-1,214x (keyframes, 8-second tests) |
+| **Whole chain** | **43x** | **450x over 66 minutes** |
 
-## Why 100 times is impossible here
-1. **Model (as run in PyTorch).** 4,300x realtime at 1 frame per 2 s needs 2,150 images per second. PyTorch on this GPU does 412, and larger batches do
-   not help. Even with instant reading and decoding, the gain stops at 19 times, or 13 times with the extra frames for
-   quick cuts.
-2. **Network.** Whole files average 1.41 GB per hour of video, so 4,300x needs about 1,700 MB/s. The Wi-Fi carries about 37,
-   and a gigabit cable about 110.
-3. **Decoding.** Every frame, on every decoder in the laptop, adds up to about 224x.
+The whole chain ran at 531x after 10 minutes, 486x after 24 and 450x after 66. The cause of the decline is not known.
 
-The network and decoding each rule it out alone. The model figure is a limit of the current software, not proof of the GPU's
-limit: vLLM and other engines were not tested. Sampling 1 frame per 10 s would still need about 430 images per second, and it found fewer
-moments in the [sampling test](frame-sampling-evidence.md).
+## Search quality
+**Keyframes alone fail.** 2,569 searches made from saved scene descriptions with known times (4 titles, searched among 22). The pass mark was set first:
+the whole 95% range must stay above -0.02 MRR and -2 points in the top 10.
 
-## What limited the overnight run
-Mainly the NVIDIA decoder: the run was at about 90% of its local-disk limit. Fresh reads from the NAS come next, so using
-the other decoders should give about 55-65x before the NAS or Wi-Fi limits it. That is an estimate, not a test.
+| Pictures | Per hour | Top 10 | MRR | MRR change (95% range) | Top-10 change, points | Verdict |
+|---|---|---|---|---|---|---|
+| 1 per 2 s | 1,800 | 65.9% | 0.407 | reference | reference | |
+| Keyframes | 708 | 53.4% | 0.330 | -0.076 (-0.091 to -0.061) | -12.4 (-14.4 to -10.5) | fail |
+| Keyframes, gaps over 4 s filled | 1,247 | 62.1% | 0.386 | -0.021 (-0.031 to -0.010) | -3.7 (-5.1 to -2.4) | fail |
+| Keyframes, gaps over 2 s filled | 2,174 | 65.3% | 0.407 | 0.000 (-0.007 to +0.008) | -0.6 (-1.6 to +0.5) | pass |
+| 1 per 5 s | 720 | 58.3% | 0.355 | -0.051 (-0.064 to -0.039) | -7.6 (-9.3 to -5.9) | fail |
 
-## Adding the Intel graphics
-Two films on the NVIDIA decoder plus two on the Intel graphics ran at **51-70x (average 58x)** over two minutes, against
-41-43x before. **That did not last: over half an hour it averaged about 39x, so there was no real gain.** A game was open at
-the time, so it should be repeated on an idle laptop. NAS reads were 17-23 MB/s.
+The descriptions were written by a local AI from whole-second frames, which favours regular sampling somewhat. Keyframes were stood in for by the nearest
+whole-second frame. Filling gaps needs the frames between keyframes decoded, so its speed will be much lower; it has not been measured.
 
-- Same frames at the same times. Model similarity to the NVIDIA version: median 0.992 on two films (5th percentile 0.977),
-  0.996 on three clips. Neighbouring frames of one shot score 0.964. Its effect on search ranking was not tested.
-- FFmpeg's `fps` filter is slow on Intel frames (17x against 43x), so it runs after the frames are copied out.
+An earlier, smaller test could not show this loss: 34 judged visual queries, 22 titles. One set of queries and mostly one AI judge, so treat it as a rough check.
 
-## Would the mini PCs help?
-Tested with a temporary pod on the worker without Jellyfin (4 CPUs, read-only media) while the overnight run continued.
+| Pictures | Per hour | Right first | Top 10 | MRR | MRR change (95% range) |
+|---|---|---|---|---|---|
+| B/16, 1 per 2 s | 1,800 | 15 | 27 | 0.564 | reference |
+| B/16, keyframes | 708 | 14 | 27 | 0.531 | -0.033 (-0.132 to +0.063) |
+| B/32, 1 per 2 s | 1,800 | 12 | 26 | 0.497 | -0.067 (-0.178 to +0.045) |
+| B/32, keyframes | 708 | 13 | 24 | 0.499 | -0.065 (-0.209 to +0.072) |
 
-| Test | Result |
-|---|---|
-| Decode every frame, 4 CPUs | 32x |
-| Read from the NAS, data already in its memory | 78 MB/s |
-| Read from the NAS, fresh data | 0-10 MB/s |
+- **Shots with no picture at all** (13,221 shots): keyframes 17.3%, 1 per 2 s 11.7%, keyframes with gaps over 2 s filled 6.9%.
+- Some B/32 and keyframe results had no verdict and count as wrong, which works against those rows.
 
-They can decode, and their network link is fine, but fresh data from the NAS's hard disks is too slow to feed them. With the
-run's own reads (about 17 MB/s), the disks delivered roughly 25 MB/s in total, or about 60x. **More decoders cannot pass that
-until the disks deliver more.** The workers are virtual machines with 6 CPUs, 8 GB and no AVX, which also slows decoding.
+## What limits it now
+Every keyframe costs the disk one jump. It served 167 a second in the best short test and about 93 over the long run. 4,300x at one keyframe per
+4-5 s needs roughly 900. Staying within 167 would mean one picture per 26 s.
+
+## What did not help
+- **Intel graphics:** 58x with NVIDIA for two minutes, about 39x over half an hour (a game was open); 85x on keyframes.
+- **Mini PCs:** 32x with 4 CPUs, but fresh NAS reads of 0-10 MB/s beside the run.
+- **More readers:** 520x with 8, 405x with 16, 365x with 32. One film each, so only a rough comparison.
+
+## Not tried
+- **vLLM.** The chain needs about 93 images/s and TensorRT does 647, so no gain is expected while the disk is the limit.
+- **Fewer pictures per film** on purpose, and media on an SSD.
 
 ## Limits of these tests
-- Short runs: 1 to 18 s, on four H.264 samples or a few NAS files, with other apps open. HEVC and 4K were not tested.
-- NAS speed varied a lot between runs.
-- Keyframes gave about 600 frames per hour of video, against 1,800 or more now. **Their search quality is untested**, and
-  they would miss many brief shots.
+- Stage tests lasted seconds, on four H.264 clips or a few NAS files. NAS speed varied a lot between runs.
+- mp4 indexes hold decoding times. Using them directly put pictures up to 0.17 s off; this was found and corrected by comparing with the first index.
 
-Code: `tools/probe/dec.py`, `lim2.py`, `nettest.py`, `nettest2.py` (probe branch).
+Code: `tools/probe/fastindex.py` (probe branch); first version: `dec.py`, `lim2.py`, `nettest.py`, `nettest2.py`.

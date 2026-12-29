@@ -1,12 +1,15 @@
 # Which frames to index, and with which model
 
-Measured 2026-12-28. Status: **sampling settled for now; model choice open** (larger model being re-tested on 22 titles).
+Measured 2026-12-28. Status: **sampling superseded by [ADR-005](../arch/ADR-005-frame-sampling.md); model choice open** (larger model being re-tested on 22 titles).
 
 **Question.** Is one frame per second with the smallest model the best trade between indexing time and quality?
 
 **Answer.** No. One frame every 2 seconds scored the same on ordinary descriptions, with half the vectors, but it skips
 more brief shots (see below), which the descriptions did not test. Scene cuts are worse. A larger model found
 more in a small test, so "the smallest model is enough" is not proven.
+
+> **Later the same day:** a test with 2,569 searches showed that 1 per 5 s and keyframes only both lose quality, which the 34 searches
+> below were too few to show. See ADR-005, experiment 3.
 
 ## Method
 - 40 descriptions written from memory. The 34 visual ones are scored here; the 6 quotes belong to subtitle search.
