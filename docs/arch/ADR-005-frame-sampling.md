@@ -1,12 +1,12 @@
 # ADR-005: Which Frames Scene Search Indexes
 
-- **Status:** Provisional. Chosen; the confirming race (Experiment 5) is not finished.
+- **Status:** Decided. Option B, after the confirming test (Experiment 5) did not confirm option F.
 - **Tracking issue:** none yet
 - **Date opened:** 2026-12-28
 - **Date decided:** 2026-12-28 (direction)
 - **D15 row:** 5
 
-**In one sentence:** index every keyframe, and add evenly spaced frames wherever two keyframes are more than 2 seconds apart.
+**In one sentence:** index one frame every 2 seconds, plus one for every shot that would otherwise have none.
 
 ## Context
 
@@ -27,7 +27,8 @@ keyframe before it. The encoder decides where keyframes go: usually at a scene c
 | 3 | One per 2 s misses little | It gives no picture to 12% of shots (raised by the user) | Added one picture per skipped shot |
 | 4 | Indexing cannot go much faster than 43x realtime | The user refused the argument and asked for trials. Reading only keyframes ran at about 460x | Keyframes became the leading option |
 | 5 | Keyframes find about as much: 14 against 15 right first of 34 | The user asked for proof. On 2,569 searches they lost 12 points in the top 10 | **Ruled out keyframes alone** |
-| 6 | The loss comes from long gaps between keyframes | Filling gaps over 2 s removed it; filling only gaps over 4 s did not | This decision |
+| 6 | The loss comes from long gaps between keyframes | Filling gaps over 2 s removed it; filling only gaps over 4 s did not | Gap filling was chosen |
+| 7 | Gap filling is as good as one per 2 s, and faster | On the real pictures it missed the quality mark narrowly, and was only 5% faster | Went back to one per 2 s plus skipped shots (option B) |
 
 Steps 1 and 5 share a lesson: 34 searches were too few to show a loss of this size.
 
@@ -55,6 +56,9 @@ Written before experiment 5 ran:
 3. Rule 1 must also hold on the pictures the tool really produces.
 
 ## Experiment and Evidence
+
+> **These scores compare options; they do not say how good scene search is.** Only the one scene a description was written from counts as right, even if another
+> moment shows the same thing. Real use is judged by whether the moment shows what was asked for ([ADR-004](ADR-004-evaluation-plan.md)).
 
 **1. Small judged test.** 34 visual searches, 22 titles, 34 hours, SigLIP 2 B/16. Good enough to rule out C, too small for the rest.
 [Details](../research/frame-sampling-evidence.md)
@@ -85,30 +89,44 @@ keyframe every 10 s fell from 70% to 50% in the top 10; the one with a keyframe 
 
 **4. First speed trial.** Four 6-minute local clips, CPU decoding, another job running: F 160x realtime, A 138x, A decoding every frame 97x. Far too small to decide.
 
-**5. Race on the NAS.** All 22 titles, F against A in a balanced order, then experiment 3 repeated on the real pictures. **Pending.**
+**5. Real pictures.** Experiment 3 repeated on the pictures the tool really produced, all 22 titles:
+
+| Option | Right first | Top 10 | MRR@10 | MRR change (95%) | Top-10 change, points (95%) | Rule 1 | Shots with no picture |
+|---|---|---|---|---|---|---|---|
+| A. One per 2 s | 27.4% | 63.9% | 0.384 | reference | reference | | 11.8% |
+| **F. Gaps over 2 s filled** | 28.2% | 62.5% | 0.391 | +0.007 (-0.005 to +0.020) | -1.4 (-2.9 to 0.0) | **fail** (top 10) | 7.0% |
+| B. A, plus one per skipped shot (extras are stand-ins) | 27.6% | 64.4% | 0.387 | +0.004 (0.000 to +0.007) | +0.5 (0.0 to +0.9) | pass | 0.8% |
+
+F is not shown to be worse, but it is not shown to be good enough either. Moving option A by one second changes its top 10 by 1.6 points, so the test is close to its limit.
+
+Speed, five films (10.9 hours), balanced order: F 88x realtime, A 84x. One run each, so no real difference is shown. A first race over all 22 titles was thrown out: the tool jumped to
+the wrong keyframe in 5 files and repeated pictures. It is fixed, and the tool now refuses a film with such gaps.
 
 ## Decision
 
-**Option F**, chosen by the user on 2026-12-28. It is the only option other than the reference to pass rule 1. Rules 2 and 3 are open until experiment 5 ends.
+**Option B**, chosen by the user on 2026-12-28. The user had first chosen option F, after experiment 3. Experiment 5 then failed rule 3, so by the rule written beforehand one per 2 s
+wins, unless the user prefers fewer missed shots.
 
-It is **not** chosen for being 10 times faster. That figure belongs to keyframes alone, which failed.
+The user does, and option B does better than F on both counts. Its cost is speed: every frame is decoded to find the shots. It ran at 43x in the older tool and is not measured in the new one.
+
+The 10 times faster figure belongs to keyframes alone, which failed.
 
 ## Consequences
 
-- About 2,200 pictures per hour of video, unevenly spaced. Every picture must be stored with its own time; nothing may assume a fixed rate.
-- Files with sparse keyframes take longer to index than files with dense ones.
-- Films indexed by option B keep a valid index and need not be redone for this decision.
+
+- About 2,400 pictures per hour of video, unevenly spaced. Every picture must be stored with its own time; nothing may assume a fixed rate.
+- Every frame has to be decoded to find the shots, so indexing stays near 43x realtime until a faster version is built.
 - Any keyframe-only index is a stand-in, and must be marked as such in its own description file (`"sampling": "keyframes"`).
 - [ADR-004](ADR-004-evaluation-plan.md) still names one frame per second as its default. That has to be settled before the scene-search eval runs.
-- A video whose keyframe index is missing or broken needs a fallback: decode it from start to end. Not built.
 
 ## Known Limitations / What Would Change This
 
 - **The descriptions in experiment 3** were written by a local AI from evenly spaced whole-second frames of 4 titles. That slightly favours option A, and they are longer
   and more literal than what people type.
-- **Experiment 3 used stand-ins:** the nearest whole-second picture, not the real keyframe. Experiment 5 repeats it with real ones.
+- **Experiment 3 used stand-ins:** the nearest whole-second picture, not the real keyframe. Experiment 5 repeated it with real ones.
 - **Brief moments:** no test yet uses searches written for things on screen under 2 s. Experiment 2 only counts pictures.
 - **One picture model** (SigLIP 2 B/16). A different model may need different spacing.
-- **What would overturn it:** failing rule 1 on real pictures; or no speed gain over one per 2 s, in which case A is simpler and only the missed-shot count argues for F.
+- **The extra frames in experiment 5 were stand-ins,** from that test's own list of cuts (46 an hour). The tool's own detector adds about 590 an hour.
+- **What would overturn it:** a method that passes rule 1 on real pictures, leaves as few shots without one, and is much faster.
 
 Code (probe branch): `gapindex.py`, `keyframe_quality.py`, `keyframe_shots.py`, `sampling.py`. Speed background: [indexing speed](../research/indexing-speed-limits.md).

@@ -38,8 +38,8 @@ Added 2026-12-28 and replaced the same day, before the suite below ran. v1 searc
 **The quote suite:**
 
 1. **Generated quotes, about 2,000:** lines sampled from films and episodes, SRT and ASS, typed exactly or with generated errors (a typo, wrong words, a missing word, half a line, expanded contractions, very short lines).
-2. **Real misquotes:** 30 typed by the user from memory without looking them up, about half from episodes, plus well-known misquotes. They test whether generated errors resemble real ones. A misquote counts as right only in the intended title; where that title is not in the library, the right outcome is no confident answer. Well-known misquotes are reported separately and do not count towards the 30.
-3. **Absent quotes:** lines nobody says in the indexed library. Reported: how often search answers anyway, and how confidently.
+2. **Real misquotes:** 30 common misquotes of titles in the library, 12 from episodes, chosen by the agent (the user decided this on 2026-12-28 instead of typing 30 from memory). Three use wording from published lists; most are the agent's own wording. They test whether generated errors resemble real ones. A misquote counts as right only in the intended title; where that title is not in the library, the right outcome is no confident answer. Well-known misquotes are reported separately and do not count towards the 30.
+3. **Absent quotes:** lines nobody says in the indexed library. Reported: how often search answers anyway, and how often without the "No exact match" label (best score 0.75 or more).
 4. **Rival methods:** plain BM25 and exact phrase search, on the same queries. The search method must beat plain BM25 on MRR@10 (paired bootstrap, 95% interval above zero), or the simpler one is used.
 5. **Whole-system checks:** library access, watch progress, playback start, and speed on a worker node.
 
@@ -53,13 +53,13 @@ Added 2026-12-28 and replaced the same day, before the suite below ran. v1 searc
 |---|---|
 | Exact lines | 98% right first |
 | One typo, one wrong word, one missing word (each) | 95% in the top 3 |
-| The user's 30 misquotes | 24 in the top 3 |
+| The 30 common misquotes | 24 in the top 3 |
 | Library access and watch progress | No failures |
 | Speed on a worker node, whole-library index, while transcoding | p95 at most 500 ms |
 
 A failed mark means the search is fixed, not the mark lowered. A repaired search needs a fresh locked set.
 
-- **Limits:** the films were already used in earlier prototype tests, though only totals were looked at. Thirty misquotes can expose a large failure, not separate close options. One library and one person's memory.
+- **Limits:** the films were already used in earlier prototype tests, though only totals were looked at. Thirty misquotes can expose a large failure, not separate close options. One library. The misquotes do not test how the user misremembers lines.
 - **Queries written earlier** for the full plan are kept, unfrozen. If frame search is later compared by this plan, results the user has seen by then must not shape new queries.
 
 ## Decision Rule
@@ -75,6 +75,10 @@ None run yet. The 10-query labelling trial, which times labelling and checks lab
 Option C, with the following plan.
 
 ### What counts as a hit
+
+**Amended 2026-12-28 (user's decision):** for scene search, a result is right if **the moment shows what was asked for**. It does not have to be the exact scene the searcher had in mind. So for every visual query, a result outside the Labelled span
+also counts if it meets the relevance rubric below; being marked wrong only for being a different scene is a fault of the test. Dialogue queries are unchanged. This means results of visual single-answer queries need judging too, which the plan below does not yet
+allow for. Settle how (who judges, how many, and the 70/30 mix) before anything is frozen.
 
 - **Single-answer queries:** a returned Moment is a hit if its timestamp is inside the **Labelled span**, or up to **3 s before** its start. Only the first result in a span counts; later results in the same span count as misses.
 - **Labelled span:** the stretch where landing would satisfy the searcher. For visual queries, from when what is described first becomes visible to when it stops. For dialogue queries, the whole exchange containing the line, from its first turn to its last, so a slightly misremembered quote still lands at the start of the conversation. Gaps under 5 s are joined. (Dialogue rule added 2026-12-14 during the labelling trial, before any system ran.)
