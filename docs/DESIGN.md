@@ -69,7 +69,7 @@ Full definitions, and the reasons for them: [ADR-004](arch/ADR-004-evaluation-pl
 
 ## D5. Evaluation Plan
 
-**v1 uses the quote suite, with fixed pass marks** ([ADR-004](arch/ADR-004-evaluation-plan.md), What v1 uses). The rest of this section, and the targets in D4, apply when frame search is added.
+**v1 uses the quote suite, with fixed pass marks** ([ADR-004](arch/ADR-004-evaluation-plan.md), What v1 uses; [evidence and sources](research/quote-eval-evidence.md)). It covers generated typing errors, real misquotes, quotes nobody says, a listening check, library access, watch progress and speed. The locked test has not run. The rest of this section, and the targets in D4, apply when frame search is added.
 
 Decided in [ADR-004](arch/ADR-004-evaluation-plan.md). In short:
 
@@ -180,3 +180,4 @@ Two workloads with different goals (see [ADR-002](arch/ADR-002-throughput-vs-lat
 | 2026-12-28 | v0 | Evidence added: [frame sampling and model size](research/frame-sampling-evidence.md), [indexing speed limits](research/indexing-speed-limits.md), [scene search prototype](research/scene-search-prototype.md) with query routing. The prototype indexes 1 frame per 2 s plus one per otherwise skipped picture; ADR-004's baseline still says 1 per second and has to be reconciled before the eval. |
 | 2026-12-28 | v0 | v1 gets its own quote eval suite with fixed pass marks (D5, ADR-004). Subtitle facts corrected in D6: almost all are sidecar files, and about 1-2% of files labelled English are not. [Indexing speed](research/indexing-speed-limits.md) rewritten: keyframes only runs about 10 times faster but fails the quality test. ADR-005 opened, keyframes with gaps over 2 s filled was chosen, then not confirmed on real pictures; decided: one per 2 s plus one per skipped shot. |
 | 2026-12-29 | v0 | Quote results under a score of 0.75 are labelled "No exact match. Closest lines:" instead of being hidden or shown as found. Measured on 186 fresh quotes of 5-14 words: no exact quote is labelled, 93% of quotes with one wrong word are found without the label, and 14% (10-20%) of quotes nobody says still pass for found. |
+| 2026-12-30 | v0 | v1 quote eval tightened before its locked test (D5, ADR-004): larger samples, real misquotes from public posts, marks for contractions, typed titles and quotes nobody says, a listening check, SRT only, and a limit on retries. [Evidence](research/quote-eval-evidence.md). |

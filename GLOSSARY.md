@@ -43,3 +43,15 @@ _Avoid_: Using it to mean the indexed unit or a search result
 **Labelled span**:
 The stretch of a **Media item** marked as the answer to an eval query: where landing would satisfy the searcher. For a visual query, from when what it describes first becomes visible to when it stops; for a dialogue query, the whole exchange containing the line. A returned **Moment** that falls inside it (or just before it) is a hit.
 _Avoid_: Ground truth timestamp, answer segment
+
+**Misquote**:
+A line typed the way someone remembers it, where the wording differs from what is said. It has one intended line in one intended **Media item**.
+_Avoid_: Using it for errors made by a program (those are generated quotes)
+
+**Absent quote**:
+A line that nobody says in any searchable **Media item**. The right outcome is no confident answer.
+_Avoid_: Negative query, no-answer query
+
+**Locked set**:
+The eval queries, drawn from titles never used for tuning, that decide whether search passes. The rest are practice.
+_Avoid_: Test set (for quote search), holdout
